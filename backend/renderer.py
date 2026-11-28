@@ -1214,6 +1214,52 @@ def normalize_character_to_strict_80_20_green_plate(
         return None
 
 
+_IMAGE_VALID_CACHE_LOCK = threading.Lock()
+_THUMB_FILE_VALID_CACHE: Dict[str, Tuple[int, int, bool]] = {}
+_GREEN_PLATE_VALID_CACHE: Dict[str, Tuple[int, int, Tuple[Tuple[int, int], ...], bool]] = {}
+
+
+def _is_placeholder_rgb_small(arr_rgb: Any) -> Tuple[bool, str]:
+    """Kiểm tra mảng RGB đã thu nhỏ (160x160 / 160x240) có phải khung loading placeholder của ChatGPT Web không."""
+    import numpy as np
+
+    non_green = ~(
+        (arr_rgb[:, :, 0] <= 25) & (arr_rgb[:, :, 1] >= 210) & (arr_rgb[:, :, 2] <= 25)
+    )
+    fg = arr_rgb[non_green]
+    if fg.shape[0] < 200:
+        return True, "EMPTY_FOREGROUND"
+
+    r = fg[:, 0].astype(np.int16)
+    g = fg[:, 1].astype(np.int16)
+    b = fg[:, 2].astype(np.int16)
+
+    dark_mask = (r < 22) & (g < 22) & (b < 22)
+    blue_mask = (b > r + 42) & (r < 135) & (g <= b + 8)
+    warm_or_light_mask = (r > 140) | ((r > 80) & (g > 80) & (b < 180))
+
+    dark_ratio = float(np.mean(dark_mask))
+    blue_ratio = float(np.mean(blue_mask))
+    dark_or_blue_ratio = float(np.mean(dark_mask | blue_mask))
+    warm_or_light_ratio = float(np.mean(warm_or_light_mask))
+
+    if (
+        dark_ratio >= 0.18
+        and blue_ratio >= 0.14
+        and dark_or_blue_ratio >= 0.84
+        and warm_or_light_ratio < 0.06
+    ):
+        return (
+            True,
+            f"CHATGPT_BLUE_PLACEHOLDER (dark={dark_ratio:.2f}, blue={blue_ratio:.2f})",
+        )
+
+    if dark_ratio > 0.92 and float(np.std(fg.astype(np.float32))) < 4.0:
+        return True, "BLANK_BLACK_FRAME"
+
+    return False, ""
+
+
 def is_chatgpt_placeholder_image_bytes(img_bytes: bytes) -> Tuple[bool, str]:
     """
     Phát hiện ảnh placeholder/loading của ChatGPT Web (khung đen + 4 khối xanh dương bo góc
@@ -1234,45 +1280,7 @@ def is_chatgpt_placeholder_image_bytes(img_bytes: bytes) -> Tuple[bool, str]:
                 return True, f"TOO_SMALL_{w}x{h}"
             im_small = im_raw.convert("RGB").resize((160, 160), Image.Resampling.BILINEAR)
         arr = np.asarray(im_small, dtype=np.uint8)
-        # Bỏ qua vùng nền xanh lá chroma #00FF00 khi kiểm tra ảnh nhân vật nền xanh 9:16
-        non_green = ~(
-            (arr[:, :, 0] <= 25) & (arr[:, :, 1] >= 210) & (arr[:, :, 2] <= 25)
-        )
-        fg = arr[non_green]
-        if fg.shape[0] < 200:
-            return True, "EMPTY_FOREGROUND"
-
-        r = fg[:, 0].astype(np.int16)
-        g = fg[:, 1].astype(np.int16)
-        b = fg[:, 2].astype(np.int16)
-
-        dark_mask = (r < 22) & (g < 22) & (b < 22)
-        blue_mask = (b > r + 42) & (r < 135) & (g <= b + 8)
-        warm_or_light_mask = (r > 140) | ((r > 80) & (g > 80) & (b < 180))
-
-        dark_ratio = float(np.mean(dark_mask))
-        blue_ratio = float(np.mean(blue_mask))
-        dark_or_blue_ratio = float(np.mean(dark_mask | blue_mask))
-        warm_or_light_ratio = float(np.mean(warm_or_light_mask))
-
-        # Đặc trưng của thẻ <img> loading placeholder trên ChatGPT Web:
-        # nền đen (#000000) + các khối bo góc xanh dương (#0066CC/#1E88E5/#5BB4FF), gần như 0% màu ấm/da/chữ sáng
-        if (
-            dark_ratio >= 0.18
-            and blue_ratio >= 0.14
-            and dark_or_blue_ratio >= 0.84
-            and warm_or_light_ratio < 0.06
-        ):
-            return (
-                True,
-                f"CHATGPT_BLUE_PLACEHOLDER (dark={dark_ratio:.2f}, blue={blue_ratio:.2f})",
-            )
-
-        # Khung đen trống hoàn toàn
-        if dark_ratio > 0.92 and float(np.std(fg.astype(np.float32))) < 4.0:
-            return True, "BLANK_BLACK_FRAME"
-
-        return False, ""
+        return _is_placeholder_rgb_small(arr)
     except Exception:
         return True, "UNREADABLE_IMAGE"
 
@@ -1283,10 +1291,23 @@ def is_valid_generated_thumbnail_file(thumb_path: Path) -> bool:
         return False
     try:
         p = Path(thumb_path)
-        if not p.exists() or p.stat().st_size <= 4_000:
+        if not p.exists():
             return False
+        st = p.stat()
+        if st.st_size <= 4_000:
+            return False
+        cache_key = str(p.resolve())
+        with _IMAGE_VALID_CACHE_LOCK:
+            cached = _THUMB_FILE_VALID_CACHE.get(cache_key)
+            if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+                return cached[2]
         is_ph, _ = is_chatgpt_placeholder_image_bytes(p.read_bytes())
-        return not is_ph
+        ok = not is_ph
+        with _IMAGE_VALID_CACHE_LOCK:
+            if len(_THUMB_FILE_VALID_CACHE) >= 4096:
+                _THUMB_FILE_VALID_CACHE.clear()
+            _THUMB_FILE_VALID_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, ok)
+        return ok
     except Exception:
         return False
 
@@ -1297,19 +1318,12 @@ def _is_green_plate_clean_and_large(plate_path: Path) -> bool:
         return False
     try:
         plate_path = Path(plate_path)
-        if not plate_path.exists() or plate_path.stat().st_size < 5_000:
+        if not plate_path.exists():
+            return False
+        st = plate_path.stat()
+        if st.st_size < 5_000:
             return False
 
-        import numpy as np
-        from PIL import Image
-
-        raw_bytes = plate_path.read_bytes()
-        is_ph, _ = is_chatgpt_placeholder_image_bytes(raw_bytes)
-        if is_ph:
-            return False
-
-        im_raw = Image.open(plate_path)
-        png_stamp = str(im_raw.info.get("green_plate_engine", "")).strip()
         stamp_candidates = (
             plate_path.parent / "green_plate_version.txt",
             plate_path.parent / "script_green_images" / "green_plate_version.txt",
@@ -1317,29 +1331,67 @@ def _is_green_plate_clean_and_large(plate_path: Path) -> bool:
             / "script_green_images"
             / "green_plate_version.txt",
         )
-        has_valid_stamp = (png_stamp == GREEN_PLATE_ENGINE_STAMP) or any(
-            sc.exists()
-            and sc.read_text(encoding="utf-8", errors="ignore").strip()
-            == GREEN_PLATE_ENGINE_STAMP
+        stamp_sig = tuple(
+            (sc.stat().st_mtime_ns, sc.stat().st_size) if sc.exists() else (0, 0)
             for sc in stamp_candidates
         )
-        if not has_valid_stamp:
-            return False
+        cache_key = str(plate_path.resolve())
+        with _IMAGE_VALID_CACHE_LOCK:
+            cached = _GREEN_PLATE_VALID_CACHE.get(cache_key)
+            if (
+                cached
+                and cached[0] == st.st_mtime_ns
+                and cached[1] == st.st_size
+                and cached[2] == stamp_sig
+            ):
+                return cached[3]
 
-        im = im_raw.convert("RGB")
-        w, h = im.size
-        # Bắt buộc phải là ảnh khổ dọc 9:16 (h > w, ví dụ 1080x1920 hoặc 1024x1536)
-        if h <= w or w < 720 or h < 1200:
-            return False
-        arr = np.asarray(im, dtype=np.uint8)
+        import io
+
+        import numpy as np
+        from PIL import Image
+
+        def _store_and_return(val: bool) -> bool:
+            with _IMAGE_VALID_CACHE_LOCK:
+                if len(_GREEN_PLATE_VALID_CACHE) >= 4096:
+                    _GREEN_PLATE_VALID_CACHE.clear()
+                _GREEN_PLATE_VALID_CACHE[cache_key] = (
+                    st.st_mtime_ns,
+                    st.st_size,
+                    stamp_sig,
+                    val,
+                )
+            return val
+
+        raw_bytes = plate_path.read_bytes()
+        with Image.open(io.BytesIO(raw_bytes)) as im_raw:
+            w, h = im_raw.size
+            # Bắt buộc phải là ảnh khổ dọc 9:16 (h > w, ví dụ 1080x1920 hoặc 1024x1536)
+            if h <= w or w < 720 or h < 1200:
+                return _store_and_return(False)
+            png_stamp = str(im_raw.info.get("green_plate_engine", "")).strip()
+            has_valid_stamp = (png_stamp == GREEN_PLATE_ENGINE_STAMP) or any(
+                sc.exists()
+                and sc.read_text(encoding="utf-8", errors="ignore").strip()
+                == GREEN_PLATE_ENGINE_STAMP
+                for sc in stamp_candidates
+            )
+            if not has_valid_stamp:
+                return _store_and_return(False)
+            im_small = im_raw.convert("RGB").resize((160, 240), Image.Resampling.BILINEAR)
+
+        arr = np.asarray(im_small, dtype=np.uint8)
+        is_ph, _ = _is_placeholder_rgb_small(arr)
+        if is_ph:
+            return _store_and_return(False)
         is_exact_green = (
             (arr[:, :, 0] <= 20) & (arr[:, :, 1] >= 220) & (arr[:, :, 2] <= 20)
         )
         green_ratio = float(np.mean(is_exact_green))
         char_ratio = 1.0 - green_ratio
         if green_ratio < 0.08 or char_ratio < 0.08:
-            return False
-        return True
+            return _store_and_return(False)
+        return _store_and_return(True)
     except Exception:
         return False
 

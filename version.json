@@ -1,8 +1,8 @@
 {
-  "version": "V2.2.13",
-  "build_number": 233,
-  "released_at": "2026-11-29 01:26:01",
+  "version": "V2.2.14",
+  "build_number": 234,
+  "released_at": "2026-11-29 01:38:27",
   "repo": "phamngocthu661-lang/mexico-ong-gia-studio",
   "branch": "main",
-  "changelog": "V2.2.13 (Build #233): Go bat buoc THUMBNAIL.png (16:9) khoi chot chan Render MP4 — chi can THUMBNAIL-NENXANH.png khi dung nhan vat nen xanh; co THUMBNAIL.png thi dong goi kem sau khi render xong, bao toan thumb_mode rieng cua du an."
+  "changelog": "V2.2.14: Tang toc quet load thu muc 100-300 du an (chuyen sinh 7 anh nen xanh sang luc Render thay vi luc quet thu muc, them cache kiem tra anh nen xanh va fast-path doc kich ban, bo quet lap 2 luot va xoa spam log)"
 }

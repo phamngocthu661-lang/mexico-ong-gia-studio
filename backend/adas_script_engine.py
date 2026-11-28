@@ -6709,10 +6709,14 @@ class ADASScriptEngine:
         }
 
     def has_valid_script_on_disk(
-        self, ma_id: str, min_pure_chars: int = 35000, min_part_chars: int = 9500
+        self,
+        ma_id: str,
+        min_pure_chars: int = 35000,
+        min_part_chars: int = 9500,
+        idea: Optional[Dict[str, Any]] = None,
     ) -> Tuple[bool, str, int]:
         """
-        Kiểm tra nghiêm ngặt xem dự án `ma_id` đã có kịch bản tiếng Nhật ĐỦ 3 PART (A + B + C) và ĐỦ ĐỘ DÀI CHUẨN hay chưa:
+        Kiểm tra nghiêm ngặt xem dự án `ma_id` đã có kịch bản ĐỦ 3 PART (A + B + C) và ĐỦ ĐỘ DÀI CHUẨN hay chưa:
         - Kiểm tra trên cả `projects_dir` và `final_video_dir`.
         - Tự động quét và xóa sạch mọi dòng `[LOCKED_TITLE]` / Metadata rò rỉ trong cả `script_clean.txt` và `renders/{ma_id}_KICH_BAN.txt`.
         """
@@ -6722,7 +6726,7 @@ class ADASScriptEngine:
         if not proj_dir.exists() and not final_proj_dir.exists():
             return False, "", 0
 
-        ck_disk = self._get_idea_channel_key(ma_id=ma_id)
+        ck_disk = self._get_idea_channel_key(ma_id=ma_id, idea=idea)
         prof_disk = get_script_length_profile(ck_disk)
         prof_min_part = min(
             int(v.get("part_floor", prof_disk.get("min_part", 8500)))
@@ -6744,17 +6748,38 @@ class ADASScriptEngine:
         has_any_part_file = pa.exists() or pb.exists() or pc.exists()
 
         if has_any_part_file:
+            # Fast-path an toàn: nếu đủ 3 part A/B/C và script_clean.txt mới hơn hoặc bằng cả 3 part và không chứa tag rò rỉ
+            if pa.exists() and pb.exists() and pc.exists() and script_file.exists():
+                try:
+                    st_a, st_b, st_c = pa.stat(), pb.stat(), pc.stat()
+                    st_sc = script_file.stat()
+                    if (
+                        st_a.st_size >= eff_min_part
+                        and st_b.st_size >= eff_min_part
+                        and st_c.st_size >= eff_min_part
+                        and st_sc.st_size >= min_pure_chars
+                        and st_sc.st_mtime_ns >= max(st_a.st_mtime_ns, st_b.st_mtime_ns, st_c.st_mtime_ns)
+                    ):
+                        sc_raw_fast = script_file.read_text(encoding="utf-8", errors="ignore").strip()
+                        _, sc_leaks_fast = strip_leaked_titles_and_metadata(sc_raw_fast)
+                        cnt_fast = pure_char_count(sc_raw_fast)
+                        if not sc_leaks_fast and cnt_fast >= min_pure_chars:
+                            return True, sc_raw_fast, cnt_fast
+                except Exception:
+                    pass
+
             prog = self.get_script_parts_progress(ma_id, min_part_chars=eff_min_part)
             if prog["all_three_valid"]:
-                combined = "\n\n".join(
+                combined_raw = "\n\n".join(
                     [
                         prog["part_texts"]["A"],
                         prog["part_texts"]["B"],
                         prog["part_texts"]["C"],
                     ]
                 ).strip()
-                combined, _ = self._sanitize_and_note_script_text(
-                    ma_id, combined, source_label="combined_parts"
+                # Chỉ tách sạch nhãn [PART 1..7] cho bản đọc TTS/script_clean mà không spam log rò rỉ giả
+                combined, _ = strip_leaked_titles_and_metadata(
+                    combined_raw, strip_part_headings=True
                 )
                 cnt = pure_char_count(combined)
                 if cnt >= min_pure_chars:
@@ -6967,6 +6992,23 @@ class ADASScriptEngine:
             ma_id=ma_id, idea=idea, thumb_mode=fallback_thumb_mode
         )
 
+    def _find_saved_idea_raw(self, ma_id: str) -> Optional[Dict[str, Any]]:
+        """Tìm nhanh metadata của `ma_id` trong file index JSON mà không kích hoạt quét lại toàn bộ thư mục trên đĩa."""
+        mid_target = str(ma_id or "").strip()
+        if not mid_target:
+            return None
+        for idx_p in (self.ideas_file, self.projects_dir / "_saved_ideas_index.json"):
+            if idx_p.exists():
+                try:
+                    data = json.loads(idx_p.read_text(encoding="utf-8"))
+                    if isinstance(data, list):
+                        for it in data:
+                            if isinstance(it, dict) and str(it.get("ma_id", "")).strip() == mid_target:
+                                return it
+                except Exception:
+                    pass
+        return None
+
     def _get_idea_thumb_mode(
         self,
         ma_id: str = "",
@@ -6996,14 +7038,9 @@ class ADASScriptEngine:
                             return normalize_thumb_mode(info_d.get("thumb_mode"))
                     except Exception:
                         pass
-            try:
-                for it in self.load_saved_ideas():
-                    if str(it.get("ma_id", "")).strip() == str(ma_id).strip():
-                        if it.get("thumb_mode"):
-                            return normalize_thumb_mode(it.get("thumb_mode"))
-                        break
-            except Exception:
-                pass
+            it_raw = self._find_saved_idea_raw(ma_id)
+            if isinstance(it_raw, dict) and it_raw.get("thumb_mode"):
+                return normalize_thumb_mode(it_raw.get("thumb_mode"))
         return "both"
 
     def _get_idea_channel_key(
@@ -7027,42 +7064,58 @@ class ADASScriptEngine:
                             return normalize_channel_key(info_d.get("channel_key"))
                     except Exception:
                         pass
-            try:
-                for it in self.load_saved_ideas():
-                    if str(it.get("ma_id", "")).strip() == str(ma_id).strip():
-                        if it.get("channel_key"):
-                            return normalize_channel_key(it.get("channel_key"))
-            except Exception:
-                pass
+            it_raw = self._find_saved_idea_raw(ma_id)
+            if isinstance(it_raw, dict) and it_raw.get("channel_key"):
+                return normalize_channel_key(it_raw.get("channel_key"))
         try:
             return normalize_channel_key(get_license_manager().get_active_channel_key())
         except Exception:
             return "padre_mx"
 
     def has_thumbnail_and_seo_on_disk(
-        self, ma_id: str, thumb_mode: Optional[str] = None
+        self,
+        ma_id: str,
+        thumb_mode: Optional[str] = None,
+        idea: Optional[Dict[str, Any]] = None,
     ) -> Tuple[bool, bool, str]:
         """
         Kiểm tra và tự động đồng bộ bộ Thumbnail (`THUMBNAIL.png` + `THUMBNAIL-NENXANH.png` cho `padre_mx`,
         hoặc chỉ `THUMBNAIL-NENXANH.png` khi chọn `thumb_mode="green_only"`, hoặc chỉ `THUMBNAIL.png` cho `homeless`/`mafia`) + SEO của dự án `ma_id`
         (trên cả `projects_dir` và `final_video_dir`).
+        Không tạo trước 7 ảnh `script_green_images/green_part_01..07.png` ở bước quét thư mục (chỉ tạo lười khi render thực tế).
         Trả về `(has_thumbnail, has_seo, thumb_path_str)`.
         """
-        is_homeless_proj = self._get_idea_channel_key(ma_id=ma_id) in (
+        proj_dir = self._get_effective_project_dir(ma_id)
+        f_dir = getattr(self, "final_video_dir", None)
+        final_proj_dir = (Path(f_dir) / ma_id) if f_dir else proj_dir
+        if not proj_dir.exists() and not final_proj_dir.exists():
+            return False, False, ""
+
+        idea_ctx = idea
+        if idea_ctx is None:
+            info_p = proj_dir / "idea_info.json"
+            if not info_p.exists():
+                info_p = final_proj_dir / "idea_info.json"
+            if info_p.exists():
+                try:
+                    loaded_info = json.loads(info_p.read_text(encoding="utf-8"))
+                    if isinstance(loaded_info, dict):
+                        idea_ctx = loaded_info
+                except Exception:
+                    idea_ctx = None
+
+        is_homeless_proj = self._get_idea_channel_key(ma_id=ma_id, idea=idea_ctx) in (
             "homeless",
             "mafia",
         )
         eff_thumb_mode = (
             "both"
             if is_homeless_proj
-            else self._get_idea_thumb_mode(ma_id=ma_id, thumb_mode=thumb_mode)
+            else self._get_idea_thumb_mode(
+                ma_id=ma_id, idea=idea_ctx, thumb_mode=thumb_mode
+            )
         )
         is_green_only_proj = (not is_homeless_proj) and (eff_thumb_mode == "green_only")
-        proj_dir = self._get_effective_project_dir(ma_id)
-        f_dir = getattr(self, "final_video_dir", None)
-        final_proj_dir = (Path(f_dir) / ma_id) if f_dir else proj_dir
-        if not proj_dir.exists() and not final_proj_dir.exists():
-            return False, False, ""
 
         renders_dir = proj_dir / "renders"
         final_renders_dir = final_proj_dir / "renders"
@@ -7092,19 +7145,26 @@ class ADASScriptEngine:
                 found_thumb = tc
                 break
 
-        if found_thumb is None:
+        if found_thumb is None and not is_green_only_proj:
+            img_exts = {".png", ".jpg", ".jpeg", ".webp"}
             for scan_dir in (proj_dir, final_proj_dir, renders_dir, final_renders_dir):
                 if not scan_dir.exists():
                     continue
-                for ext in ("*.png", "*.jpg", "*.jpeg", "*.webp"):
-                    for img_f in sorted(scan_dir.glob(ext)):
-                        up_img = img_f.name.upper()
-                        if "NENXANH" in up_img or "GREEN" in up_img or "CROP" in up_img:
-                            continue
-                        if is_valid_generated_thumbnail_file(img_f):
-                            found_thumb = img_f
-                            break
-                    if found_thumb:
+                try:
+                    entries = sorted(
+                        (Path(e.path) for e in os.scandir(scan_dir) if e.is_file()),
+                        key=lambda p: p.name,
+                    )
+                except Exception:
+                    entries = []
+                for img_f in entries:
+                    if img_f.suffix.lower() not in img_exts:
+                        continue
+                    up_img = img_f.name.upper()
+                    if "NENXANH" in up_img or "GREEN" in up_img or "CROP" in up_img:
+                        continue
+                    if is_valid_generated_thumbnail_file(img_f):
+                        found_thumb = img_f
                         break
                 if found_thumb:
                     break
@@ -7121,15 +7181,11 @@ class ADASScriptEngine:
                     pass
 
         # Với key `padre_mx`: Kiểm tra ảnh nền xanh THUMBNAIL-NENXANH.png khổ dọc 9:16 do ChatGPT tạo
-        # (chạy độc lập với `found_thumb` để hỗ trợ cả chế độ `green_only` không có THUMBNAIL.png).
-        # Với key `homeless` / `mafia`: KHÔNG dùng ảnh nền xanh kịch bản (bỏ qua hoàn toàn).
+        # (chỉ kiểm tra và đồng bộ file gốc, KHÔNG tạo trước 7 ảnh green_part_01..07.png khi đang quét thư mục).
         if not is_homeless_proj:
             try:
                 from PIL import Image as _PILImg
-                from backend.renderer import (
-                    _is_green_plate_clean_and_large,
-                    ensure_project_script_green_images,
-                )
+                from backend.renderer import _is_green_plate_clean_and_large
 
                 green_cands = (
                     target_green,
@@ -7141,43 +7197,29 @@ class ADASScriptEngine:
                     final_proj_dir / "THUMBNAIL-NENXANH.png",
                     proj_dir / "script_green_images" / "green_part_01.png",
                 )
+                valid_green: Optional[Path] = None
                 for g_cand in green_cands:
                     if not g_cand.exists():
                         continue
+                    if _is_green_plate_clean_and_large(g_cand):
+                        valid_green = g_cand
+                        break
                     # Chỉ xóa ảnh cắt ngang đời cũ (w >= h); KHÔNG tự ý xóa ảnh khổ dọc 9:16
                     try:
                         with _PILImg.open(g_cand) as _im_chk:
                             is_legacy_horiz = _im_chk.width >= _im_chk.height
                     except Exception:
                         is_legacy_horiz = False
-                    if is_legacy_horiz and not _is_green_plate_clean_and_large(
-                        g_cand
-                    ):
+                    if is_legacy_horiz:
                         try:
                             g_cand.unlink()
                         except Exception:
                             pass
 
-                valid_green: Optional[Path] = None
-                for g_cand in green_cands:
-                    if g_cand.exists() and _is_green_plate_clean_and_large(g_cand):
-                        valid_green = g_cand
-                        break
-
                 if valid_green is not None:
                     has_valid_green = True
-                    if (self.projects_dir / ma_id).exists():
-                        if not target_green.exists():
-                            shutil.copy2(valid_green, target_green)
-                        part1_chk = (
-                            proj_dir / "script_green_images" / "green_part_01.png"
-                        )
-                        if not part1_chk.exists():
-                            ensure_project_script_green_images(
-                                proj_dir=proj_dir,
-                                renders_dir=proj_dir,
-                                proj_name=ma_id,
-                            )
+                    if (self.projects_dir / ma_id).exists() and not target_green.exists():
+                        shutil.copy2(valid_green, target_green)
             except Exception:
                 pass
 
@@ -7333,73 +7375,88 @@ class ADASScriptEngine:
         """
         mid = p_dir.name
         eff_dir = self._get_effective_project_dir(mid)
-        has_sc, sc_txt, sc_chars = self.has_valid_script_on_disk(mid)
-        prog = self.get_script_parts_progress(mid)
-        partial_chars = prog["partial_chars"]
-        has_partial = len(prog["done_parts"]) > 0 and not has_sc
-        has_mp4, mp4_f, mp4_reason = self.has_valid_video_mp4_on_disk(
-            mid, sc_chars=sc_chars if has_sc else partial_chars
-        )
-
+        info_data: Optional[Dict[str, Any]] = None
         info_file = eff_dir / "idea_info.json"
         if not info_file.exists():
             info_file = p_dir / "idea_info.json"
         if info_file.exists():
             try:
-                info_data = json.loads(info_file.read_text(encoding="utf-8"))
-                if isinstance(info_data, dict) and info_data.get("ma_id"):
-                    has_th, has_seo, th_path = self.has_thumbnail_and_seo_on_disk(mid)
-                    has_v, v_dur = self.has_valid_voice_on_disk(mid)
-                    info_data["thumb_mode"] = self._get_idea_thumb_mode(
-                        mid, idea=info_data
+                loaded_info = json.loads(info_file.read_text(encoding="utf-8"))
+                if isinstance(loaded_info, dict) and loaded_info.get("ma_id"):
+                    info_data = loaded_info
+            except Exception:
+                info_data = None
+
+        has_sc, sc_txt, sc_chars = self.has_valid_script_on_disk(mid, idea=info_data)
+        if has_sc:
+            done_parts_cnt = 3
+            missing_parts_list: List[str] = []
+            partial_chars = sc_chars
+            has_partial = False
+        else:
+            prog = self.get_script_parts_progress(mid)
+            done_parts_cnt = len(prog["done_parts"])
+            missing_parts_list = prog["missing_parts"]
+            partial_chars = prog["partial_chars"]
+            has_partial = done_parts_cnt > 0
+        has_mp4, mp4_f, mp4_reason = self.has_valid_video_mp4_on_disk(
+            mid, sc_chars=sc_chars if has_sc else partial_chars
+        )
+
+        if info_data is not None:
+            try:
+                has_th, has_seo, th_path = self.has_thumbnail_and_seo_on_disk(
+                    mid, idea=info_data
+                )
+                has_v, v_dur = self.has_valid_voice_on_disk(mid)
+                info_data["thumb_mode"] = self._get_idea_thumb_mode(
+                    mid, idea=info_data
+                )
+                info_data["has_script"] = has_sc
+                info_data["has_voice"] = has_v
+                if has_v and v_dur > 0:
+                    info_data["voice_duration_sec"] = round(v_dur, 1)
+                info_data["has_thumbnail"] = has_th
+                info_data["has_seo"] = has_seo
+                if th_path:
+                    info_data["thumbnail_path"] = th_path
+                info_data["pure_char_count"] = sc_chars if has_sc else partial_chars
+                info_data["has_video_mp4"] = has_mp4
+                if has_mp4 and mp4_f:
+                    info_data["video_mp4_path"] = str(mp4_f)
+                info_data["completed_parts_count"] = done_parts_cnt
+                info_data["missing_parts"] = missing_parts_list
+                if has_mp4:
+                    info_data["status"] = "COMPLETED_VIDEO"
+                    info_data["current_step"] = (
+                        f"✅ Đã xuất Video MP4 ({sc_chars:,} chữ)"
                     )
-                    info_data["has_script"] = has_sc
-                    info_data["has_voice"] = has_v
-                    if has_v and v_dur > 0:
-                        info_data["voice_duration_sec"] = round(v_dur, 1)
-                    info_data["has_thumbnail"] = has_th
-                    info_data["has_seo"] = has_seo
-                    if th_path:
-                        info_data["thumbnail_path"] = th_path
-                    info_data["pure_char_count"] = sc_chars if has_sc else partial_chars
-                    info_data["has_video_mp4"] = has_mp4
-                    if has_mp4 and mp4_f:
-                        info_data["video_mp4_path"] = str(mp4_f)
-                    info_data["completed_parts_count"] = (
-                        3 if has_sc else len(prog["done_parts"])
-                    )
-                    info_data["missing_parts"] = [] if has_sc else prog["missing_parts"]
-                    if has_mp4:
-                        info_data["status"] = "COMPLETED_VIDEO"
+                elif has_sc:
+                    if (
+                        mp4_reason not in ("missing", "rendering_in_progress", "ok")
+                        or info_data.get("status") == "ERROR_VIDEO"
+                    ):
+                        info_data["status"] = "ERROR_VIDEO"
                         info_data["current_step"] = (
-                            f"✅ Đã xuất Video MP4 ({sc_chars:,} chữ)"
-                        )
-                    elif has_sc:
-                        if (
-                            mp4_reason not in ("missing", "rendering_in_progress", "ok")
-                            or info_data.get("status") == "ERROR_VIDEO"
-                        ):
-                            info_data["status"] = "ERROR_VIDEO"
-                            info_data["current_step"] = (
-                                f"❌ Video bị ngắt/lỗi ({mp4_reason if mp4_reason != 'missing' else 'Chưa hoàn tất'}) — Chờ Render lại ({sc_chars:,} chữ)"
-                            )
-                        else:
-                            info_data["status"] = "SCRIPT_DONE"
-                            qa_gate_sync = self._get_render_release_gate(mid, sc_txt)
-                            info_data["current_step"] = (
-                                f"📝 Đã xong Kịch bản ({sc_chars:,} chữ) — Sẵn sàng Render MP4"
-                                if qa_gate_sync["allowed"]
-                                else f"⛔ Chưa đạt QA ({sc_chars:,} chữ): {qa_gate_sync['reason'][:80]}"
-                            )
-                    elif has_partial:
-                        miss_str = ", ".join(prog["missing_parts"])
-                        info_data["status"] = "PARTIAL_SCRIPT"
-                        info_data["current_step"] = (
-                            f"⚠️ Thiếu Part {miss_str} (Mới có {len(prog['done_parts'])}/3 Part: {partial_chars:,} chữ)"
+                            f"❌ Video bị ngắt/lỗi ({mp4_reason if mp4_reason != 'missing' else 'Chưa hoàn tất'}) — Chờ Render lại ({sc_chars:,} chữ)"
                         )
                     else:
-                        info_data["status"] = "SAVED_READY"
-                    return info_data
+                        info_data["status"] = "SCRIPT_DONE"
+                        qa_gate_sync = self._get_render_release_gate(mid, sc_txt)
+                        info_data["current_step"] = (
+                            f"📝 Đã xong Kịch bản ({sc_chars:,} chữ) — Sẵn sàng Render MP4"
+                            if qa_gate_sync["allowed"]
+                            else f"⛔ Chưa đạt QA ({sc_chars:,} chữ): {qa_gate_sync['reason'][:80]}"
+                        )
+                elif has_partial:
+                    miss_str = ", ".join(missing_parts_list)
+                    info_data["status"] = "PARTIAL_SCRIPT"
+                    info_data["current_step"] = (
+                        f"⚠️ Thiếu Part {miss_str} (Mới có {done_parts_cnt}/3 Part: {partial_chars:,} chữ)"
+                    )
+                else:
+                    info_data["status"] = "SAVED_READY"
+                return info_data
             except Exception:
                 pass
 
@@ -7537,6 +7594,13 @@ class ADASScriptEngine:
             }
 
             # Bước 1: Quét thư mục con trong projects_dir & final_video_dir để tự động khôi phục các dự án
+            if not hasattr(self, "_proj_dir_mtime_cache"):
+                self._proj_dir_mtime_cache: Dict[str, Tuple[int, int, int]] = {}
+            if not hasattr(self, "_mp4_valid_cache"):
+                self._mp4_valid_cache: Dict[str, Tuple[int, int, bool, str]] = {}
+
+            just_reconstructed_ids: Set[str] = set()
+            f_dir = getattr(self, "final_video_dir", None)
             if disk_proj_map:
                 restored_items: List[Dict[str, Any]] = []
                 unblocked_deleted: Set[str] = set()
@@ -7568,7 +7632,19 @@ class ADASScriptEngine:
                     if rec:
                         restored_items.append(rec)
                         existing_ids.add(mid)
+                        just_reconstructed_ids.add(mid)
                         changed = True
+                        try:
+                            eff_r = self._get_effective_project_dir(mid)
+                            r_d = eff_r / "renders"
+                            f_r_d = (Path(f_dir) / mid / "renders") if f_dir else r_d
+                            self._proj_dir_mtime_cache[mid] = (
+                                eff_r.stat().st_mtime_ns if eff_r.exists() else 0,
+                                r_d.stat().st_mtime_ns if r_d.exists() else 0,
+                                f_r_d.stat().st_mtime_ns if f_r_d.exists() else 0,
+                            )
+                        except Exception:
+                            pass
 
                 if unblocked_deleted:
                     self._save_deleted_ids(deleted_ids)
@@ -7584,11 +7660,6 @@ class ADASScriptEngine:
                     )
 
             # Bước 2: Đồng bộ trạng thái Kịch bản (Đủ 3 Part vs Thiếu Part), Thumbnail, SEO & Video MP4 cho từng dự án
-            if not hasattr(self, "_proj_dir_mtime_cache"):
-                self._proj_dir_mtime_cache: Dict[str, Tuple[int, int, int]] = {}
-            if not hasattr(self, "_mp4_valid_cache"):
-                self._mp4_valid_cache: Dict[str, Tuple[int, int, bool, str]] = {}
-
             vp_running = bool(
                 self.video_pipeline
                 and getattr(self.video_pipeline, "is_running", False)
@@ -7608,10 +7679,11 @@ class ADASScriptEngine:
                 else set()
             )
 
-            f_dir = getattr(self, "final_video_dir", None)
             for it in ideas:
                 mid = it.get("ma_id")
                 if not mid:
+                    continue
+                if mid in just_reconstructed_ids:
                     continue
                 p_dir = self._get_effective_project_dir(mid)
                 if not p_dir.exists() and mid not in disk_proj_map:
@@ -7665,12 +7737,19 @@ class ADASScriptEngine:
                 ):
                     continue
 
-                has_sc, _, sc_chars = self.has_valid_script_on_disk(mid)
-                has_thumb, has_seo, thumb_p = self.has_thumbnail_and_seo_on_disk(mid)
-                prog = self.get_script_parts_progress(mid)
-                done_cnt = 3 if has_sc else len(prog["done_parts"])
-                missing_list = [] if has_sc else prog["missing_parts"]
-                effective_chars = sc_chars if has_sc else prog["partial_chars"]
+                has_sc, _, sc_chars = self.has_valid_script_on_disk(mid, idea=it)
+                has_thumb, has_seo, thumb_p = self.has_thumbnail_and_seo_on_disk(
+                    mid, idea=it
+                )
+                if has_sc:
+                    done_cnt = 3
+                    missing_list = []
+                    effective_chars = sc_chars
+                else:
+                    prog = self.get_script_parts_progress(mid)
+                    done_cnt = len(prog["done_parts"])
+                    missing_list = prog["missing_parts"]
+                    effective_chars = prog["partial_chars"]
 
                 has_mp4, mp4_file, mp4_reason = self.has_valid_video_mp4_on_disk(
                     mid, sc_chars=effective_chars, auto_delete_corrupted=False
@@ -8252,10 +8331,10 @@ class ADASScriptEngine:
                     del_m.unlink()
                 except Exception:
                     pass
-            has_sc, _, _ = self.has_valid_script_on_disk(clean_mid)
-            self.has_thumbnail_and_seo_on_disk(clean_mid)
-            prog = self.get_script_parts_progress(clean_mid)
-            if has_sc or len(prog["done_parts"]) > 0:
+            if any(
+                (dst_dir / fn).exists()
+                for fn in ("script_clean.txt", "part_a.txt", "part_b.txt", "part_c.txt", f"{clean_mid}_KICH_BAN.txt", "PMX_FULL_SCRIPT.txt")
+            ):
                 if clean_mid not in imported_ids:
                     imported_ids.append(clean_mid)
 
