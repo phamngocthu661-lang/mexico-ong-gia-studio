@@ -2912,8 +2912,6 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   async function triggerRenderOnly(maIds = null, onlyUnrendered = false, overrideQa = false, voiceOnly = false) {
-    const thumbModeSel = document.getElementById("adas-thumb-mode-select");
-    const activeThumbMode = (thumbModeSel && !thumbModeSel.disabled) ? (thumbModeSel.value || "both") : null;
     try {
       const res = await fetch("/api/adas/render-only", {
         method: "POST",
@@ -2924,7 +2922,7 @@ document.addEventListener("DOMContentLoaded", () => {
           video_settings: getCurrentVideoSettings(),
           override_qa: overrideQa === true,
           voice_only: voiceOnly === true,
-          thumb_mode: activeThumbMode
+          thumb_mode: null
         })
       });
       const data = await res.json().catch(() => ({}));

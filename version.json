@@ -1,8 +1,8 @@
 {
-  "version": "V2.2.12",
-  "build_number": 232,
-  "released_at": "2026-11-28 23:58:20",
+  "version": "V2.2.13",
+  "build_number": 233,
+  "released_at": "2026-11-29 01:26:01",
   "repo": "phamngocthu661-lang/mexico-ong-gia-studio",
   "branch": "main",
-  "changelog": "V2.2.12 (Build #232): Tang toc Voice GPU (~28% so voi V2.2.10, 0 loi cat bien) va chong tut toc 6GB — sort cum theo do dai trong cua so 18 cum, empty_cache theo cua so, han che gop qua dai voi cau thoai (max 2 cau <=160 ky tu), uu tien tron GPU 6GB cho Voice AI (khong cho FFmpeg chen) va giu prompt cache."
+  "changelog": "V2.2.13 (Build #233): Go bat buoc THUMBNAIL.png (16:9) khoi chot chan Render MP4 — chi can THUMBNAIL-NENXANH.png khi dung nhan vat nen xanh; co THUMBNAIL.png thi dong goi kem sau khi render xong, bao toan thumb_mode rieng cua du an."
 }

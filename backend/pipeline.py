@@ -1276,7 +1276,7 @@ class ProductionPipeline:
                             raw_job_ck = "padre_mx"
                     job_channel_key = normalize_channel_key(raw_job_ck)
 
-                    # CHỐT CHẶN BẮT BUỘC TRƯỚC VOICE & RENDER: Phải có đủ ảnh theo thumb_mode!
+                    # CHỐT CHẶN BẮT BUỘC TRƯỚC VOICE & RENDER: Chỉ cần THUMBNAIL-NENXANH.png khi dùng nhân vật nền xanh (không bắt buộc THUMBNAIL.png 16:9)!
                     import backend.renderer as _renderer_preq_mod
 
                     preq_early = _renderer_preq_mod.check_render_thumbnail_prerequisites(
@@ -1285,6 +1285,7 @@ class ProductionPipeline:
                         proj_name=proj_name,
                         channel_key=job_channel_key,
                         thumb_mode=job.get("thumb_mode"),
+                        require_main_thumb=False,
                     )
                     has_local_profiles = (self.root_dir / "config" / "browser_profiles").exists()
                     if (
@@ -1292,7 +1293,7 @@ class ProductionPipeline:
                         and has_local_profiles
                         and not getattr(self, "disable_auto_thumb_failover", False)
                     ):
-                        # Nếu trên máy có nick ChatGPT đang đăng nhập hợp lệ -> tự mở vẽ bù ảnh thiếu tuần tự rồi render luôn
+                        # Nếu trên máy có nick ChatGPT đang đăng nhập hợp lệ -> tự mở vẽ bù ảnh nền xanh thiếu tuần tự rồi render luôn
                         try:
                             from backend.adas_script_engine import (
                                 ADASScriptEngine,
@@ -1309,7 +1310,7 @@ class ProductionPipeline:
                             )
                             if logged_now:
                                 missing_now = ", ".join(
-                                    preq_early.get("missing") or ["THUMBNAIL.png"]
+                                    preq_early.get("missing") or ["THUMBNAIL-NENXANH.png"]
                                 )
                                 log_info(
                                     f"[{proj_name}] 🎨 Phát hiện thiếu {missing_now} trước Voice/Render -> Tự động gọi ChatGPT vẽ bù...",
@@ -1332,7 +1333,7 @@ class ProductionPipeline:
                                     eng_auto_th.ensure_project_thumbnail_with_failover_sync(
                                         proj_name,
                                         max_failover_rounds=2,
-                                        thumb_mode=job.get("thumb_mode"),
+                                        thumb_mode="green_only" if preq_early.get("requires_green") else job.get("thumb_mode"),
                                     )
                                 preq_early = _renderer_preq_mod.check_render_thumbnail_prerequisites(
                                     proj_dir=proj_dir,
@@ -1340,6 +1341,7 @@ class ProductionPipeline:
                                     proj_name=proj_name,
                                     channel_key=job_channel_key,
                                     thumb_mode=job.get("thumb_mode"),
+                                    require_main_thumb=False,
                                 )
                         except Exception as e_auto_th:
                             log_warn(
@@ -1350,11 +1352,11 @@ class ProductionPipeline:
 
                     if not preq_early.get("ok"):
                         missing_early = ", ".join(
-                            preq_early.get("missing") or ["THUMBNAIL.png"]
+                            preq_early.get("missing") or ["THUMBNAIL-NENXANH.png"]
                         )
                         msg_preq = (
                             f"⛔ KHÔNG RENDER MP4: Thiếu {missing_early} "
-                            f"(Key={job_channel_key.upper()}). Bắt buộc phải có đủ ảnh trước khi Render!"
+                            f"(Key={job_channel_key.upper()}). Bắt buộc phải có ảnh nhân vật nền xanh trước khi Render!"
                         )
                         log_error(
                             f"[{proj_name}] {msg_preq}",
@@ -2082,7 +2084,10 @@ class ProductionPipeline:
                                             pass
 
                             green_screen_img = None
-                            if job_channel_key not in ("homeless", "mafia"):
+                            use_script_green = _renderer_mod._is_script_green_character_enabled(
+                                job_channel_key, root_dir=self.root_dir
+                            )
+                            if use_script_green:
                                 try:
                                     from backend.renderer import (
                                         _is_green_plate_clean_and_large,
@@ -2112,7 +2117,7 @@ class ProductionPipeline:
                                         )
 
                                         log_info(
-                                            f"[{proj_name}] 🟩 Đang gọi ChatGPT tạo ảnh nhân vật nền xanh khổ dọc 9:16 từ ảnh tham chiếu THUMBNAIL.png...",
+                                            f"[{proj_name}] 🟩 Đang gọi ChatGPT tạo ảnh nhân vật nền xanh khổ dọc 9:16 (chế độ green_only)...",
                                             category="RENDER",
                                             project_id=proj_name,
                                         )
@@ -2127,12 +2132,12 @@ class ProductionPipeline:
                                         self._update_job_card_status(
                                             proj_name,
                                             "VIDEO_RENDERING",
-                                            "🟩 Đang tạo ảnh nhân vật Green 9:16 từ THUMBNAIL.png...",
+                                            "🟩 Đang tạo ảnh nhân vật Green 9:16...",
                                         )
                                         eng_gr = ADASScriptEngine(root_dir=self.root_dir)
                                         eng_gr.ensure_project_thumbnail_with_failover_sync(
                                             proj_name,
-                                            thumb_mode=job.get("thumb_mode"),
+                                            thumb_mode="green_only",
                                         )
                                         for gs_cand2 in (
                                             renders_dir / "THUMBNAIL-NENXANH.png",
@@ -2154,22 +2159,23 @@ class ProductionPipeline:
                                     project_id=proj_name,
                                 )
 
-                            # CHỐT CHẶN CUỐI TRƯỚC KHI GHÉP FFmpeg: Bắt buộc phải có đủ ảnh theo thumb_mode
+                            # CHỐT CHẶN CUỐI TRƯỚC KHI GHÉP FFmpeg: Chỉ kiểm tra ảnh nhân vật nền xanh (nếu đang bật); không bắt buộc THUMBNAIL.png 16:9
                             preq_render = _renderer_mod.check_render_thumbnail_prerequisites(
                                 proj_dir=proj_dir,
                                 final_proj_dir=final_proj_dir,
                                 proj_name=proj_name,
                                 channel_key=job_channel_key,
                                 thumb_mode=job.get("thumb_mode"),
+                                require_main_thumb=False,
                             )
                             if not preq_render.get("ok"):
                                 missing_ren = ", ".join(
-                                    preq_render.get("missing") or ["THUMBNAIL.png"]
+                                    preq_render.get("missing") or ["THUMBNAIL-NENXANH.png"]
                                 )
                                 raise RuntimeError(
                                     f"⛔ CHẶN RENDER FFmpeg [{proj_name}]: Thiếu {missing_ren} (Key={job_channel_key.upper()}). Không render khi chưa đủ ảnh bắt buộc!"
                                 )
-                            if job_channel_key not in ("homeless", "mafia") and not (
+                            if preq_render.get("requires_green") and not (
                                 green_screen_img and os.path.exists(green_screen_img)
                             ):
                                 if preq_render.get("green_path") and os.path.exists(
@@ -2522,10 +2528,15 @@ class ProductionPipeline:
                         self.state["results"] = list(completed_results)
                         progress_map[proj_name] = 100.0
 
+                    packed_msg = (
+                        f"✅ Đã xuất xong 6 file (Video, Kịch bản, SEO, Thumbnail, SRT, Timestamps) tại {final_proj_dir}"
+                        if thumb_dest.exists()
+                        else f"✅ Đã xuất xong 5 file (Video, Kịch bản, SEO, SRT, Timestamps) tại {final_proj_dir}"
+                    )
                     self._update_job_card_status(
                         proj_name,
                         "COMPLETED_VIDEO",
-                        f"✅ Đã xuất xong 6 file (Video, Kịch bản, SEO, Thumbnail, SRT, Timestamps) tại {final_proj_dir}",
+                        packed_msg,
                         extra={"video_path": str(final_video)},
                     )
                     _update_overall_progress(
@@ -2533,7 +2544,7 @@ class ProductionPipeline:
                         "completed_one",
                     )
                     log_info(
-                        f"🎉 XUẤT VIDEO THÀNH CÔNG 100% (Đóng gói gọn 6 file tại {final_proj_dir}): {final_video} (Giọng: {preset_id} {speed_val}x • Thời lượng: {job_result['duration_formatted']})",
+                        f"🎉 XUẤT VIDEO THÀNH CÔNG 100% (Đóng gói gọn {'6' if thumb_dest.exists() else '5'} file tại {final_proj_dir}): {final_video} (Giọng: {preset_id} {speed_val}x • Thời lượng: {job_result['duration_formatted']})",
                         category="RENDER",
                         project_id=proj_name,
                     )

@@ -6936,6 +6936,37 @@ class ADASScriptEngine:
                 return True, float(dur_sec)
         return False, 0.0
 
+    def _resolve_project_saved_thumb_mode(
+        self,
+        ma_id: str = "",
+        idea: Optional[Dict[str, Any]] = None,
+        fallback_thumb_mode: Optional[str] = None,
+    ) -> str:
+        """Ưu tiên `thumb_mode` đã lưu riêng trong `idea_info.json` / `idea` của dự án trước khi fallback về chế độ toàn cục trên UI."""
+        from backend.renderer import normalize_thumb_mode
+
+        ck = self._get_idea_channel_key(ma_id=ma_id, idea=idea)
+        if ck in ("homeless", "mafia"):
+            return "both"
+        if ma_id:
+            for base_d in (
+                self.projects_dir / str(ma_id),
+                self._get_effective_project_dir(str(ma_id)),
+            ):
+                info_p = base_d / "idea_info.json"
+                if info_p.exists():
+                    try:
+                        info_d = json.loads(info_p.read_text(encoding="utf-8"))
+                        if isinstance(info_d, dict) and str(info_d.get("thumb_mode") or "").strip():
+                            return normalize_thumb_mode(info_d.get("thumb_mode"))
+                    except Exception:
+                        pass
+        if isinstance(idea, dict) and str(idea.get("thumb_mode") or "").strip():
+            return normalize_thumb_mode(idea.get("thumb_mode"))
+        return self._get_idea_thumb_mode(
+            ma_id=ma_id, idea=idea, thumb_mode=fallback_thumb_mode
+        )
+
     def _get_idea_thumb_mode(
         self,
         ma_id: str = "",
@@ -12910,7 +12941,9 @@ Viết lại TOÀN BỘ Stage {letter_u} (đúng các nhãn {labels}) còn kho�
 
         vcfg = video_settings or {}
         job_channel_key = self._get_idea_channel_key(ma_id=ma_id)
-        job_thumb_mode = self._get_idea_thumb_mode(ma_id=ma_id, thumb_mode=thumb_mode)
+        job_thumb_mode = self._resolve_project_saved_thumb_mode(
+            ma_id=ma_id, fallback_thumb_mode=thumb_mode
+        )
         release_gate = self._get_render_release_gate(ma_id, script_text)
         if not release_gate["allowed"]:
             err_msg = (
@@ -12943,12 +12976,13 @@ Viết lại TOÀN BỘ Stage {letter_u} (đúng các nhãn {labels}) còn kho�
                 proj_name=ma_id,
                 channel_key=job_channel_key,
                 thumb_mode=job_thumb_mode,
+                require_main_thumb=False,
             )
             if not preq.get("ok"):
-                missing_lbl = ", ".join(preq.get("missing") or ["THUMBNAIL.png"])
+                missing_lbl = ", ".join(preq.get("missing") or ["THUMBNAIL-NENXANH.png"])
                 err_msg = (
                     f"[{ma_id}] ⛔ CHẶN {'TẠO VOICE' if voice_only else 'RENDER MP4'}: Thiếu {missing_lbl} "
-                    f"(Key={job_channel_key.upper()}). Không tiến hành khi chưa đủ ảnh bắt buộc!"
+                    f"(Key={job_channel_key.upper()}). Không tiến hành khi chưa có ảnh nhân vật nền xanh bắt buộc!"
                 )
                 log_error("VIDEO", err_msg, project_id=ma_id)
                 self._update_idea_record(
@@ -13193,8 +13227,8 @@ Viết lại TOÀN BỘ Stage {letter_u} (đúng các nhãn {labels}) còn kho�
             from backend.renderer import check_render_thumbnail_prerequisites
 
             job_ck_existing = self._get_idea_channel_key(ma_id=ma_id, idea=idea)
-            job_tm_existing = self._get_idea_thumb_mode(
-                ma_id=ma_id, idea=idea, thumb_mode=thumb_mode
+            job_tm_existing = self._resolve_project_saved_thumb_mode(
+                ma_id=ma_id, idea=idea, fallback_thumb_mode=thumb_mode
             )
             final_proj_dir_ex = (
                 getattr(self, "final_video_dir", None) or self.projects_dir
@@ -13205,12 +13239,25 @@ Viết lại TOÀN BỘ Stage {letter_u} (đúng các nhãn {labels}) còn kho�
                 proj_name=ma_id,
                 channel_key=job_ck_existing,
                 thumb_mode=job_tm_existing,
+                require_main_thumb=True,
+            )
+            preq_render_ex = check_render_thumbnail_prerequisites(
+                proj_dir=proj_dir,
+                final_proj_dir=final_proj_dir_ex,
+                proj_name=ma_id,
+                channel_key=job_ck_existing,
+                thumb_mode=job_tm_existing,
+                require_main_thumb=False,
             )
 
-            # BẮT BUỘC MỌI KỊCH BẢN PHẢI CÓ ĐỦ THUMBNAIL THEO CHẾ ĐỘ ĐÃ CHỌN:
-            if not preq_existing.get("ok") and not self.should_stop:
+            # Nếu thiếu ảnh theo chế độ đã chọn: chỉ gọi ChatGPT bù khi chưa đủ ảnh cho Render hoặc khi không ở chế độ fast handoff
+            if (
+                not preq_existing.get("ok")
+                and not (defer_video_handoff and preq_render_ex.get("ok"))
+                and not self.should_stop
+            ):
                 missing_str = ", ".join(
-                    preq_existing.get("missing") or ["THUMBNAIL.png"]
+                    preq_existing.get("missing") or ["THUMBNAIL-NENXANH.png"]
                 )
                 try:
                     self._emit(
@@ -13238,6 +13285,15 @@ Viết lại TOÀN BỘ Stage {letter_u} (đúng các nhãn {labels}) còn kho�
                     proj_name=ma_id,
                     channel_key=job_ck_existing,
                     thumb_mode=job_tm_existing,
+                    require_main_thumb=True,
+                )
+                preq_render_ex = check_render_thumbnail_prerequisites(
+                    proj_dir=proj_dir,
+                    final_proj_dir=final_proj_dir_ex,
+                    proj_name=ma_id,
+                    channel_key=job_ck_existing,
+                    thumb_mode=job_tm_existing,
+                    require_main_thumb=False,
                 )
 
             thumb_files = [
@@ -13249,7 +13305,8 @@ Viết lại TOÀN BỘ Stage {letter_u} (đúng các nhãn {labels}) còn kho�
                 if p
             ]
             has_th_now = bool(preq_existing.get("ok"))
-            missing_after_ex = preq_existing.get("missing") or []
+            has_render_th_now = bool(preq_render_ex.get("ok"))
+            missing_after_ex = preq_render_ex.get("missing") or []
 
             video_triggered = False
             if (
@@ -13257,7 +13314,7 @@ Viết lại TOÀN BỘ Stage {letter_u} (đúng các nhãn {labels}) còn kho�
                 and not defer_video_handoff
                 and self.video_pipeline is not None
             ):
-                if has_th_now:
+                if has_render_th_now:
                     self._emit(
                         current_ma_id=ma_id,
                         current_step=(
@@ -13281,7 +13338,7 @@ Viết lại TOÀN BỘ Stage {letter_u} (đúng các nhãn {labels}) còn kho�
                         thumb_mode=job_tm_existing,
                     )
                 else:
-                    missing_lbl_ex = ", ".join(missing_after_ex)
+                    missing_lbl_ex = ", ".join(missing_after_ex or ["THUMBNAIL-NENXANH.png"])
                     self._update_idea_record(
                         ma_id,
                         locked_title=locked_title,
@@ -13301,8 +13358,8 @@ Viết lại TOÀN BỘ Stage {letter_u} (đúng các nhãn {labels}) còn kho�
                     )
             else:
                 req_cnt_ex = (
-                    (1 if preq_existing.get("requires_main") else 0)
-                    + (1 if preq_existing.get("requires_green") else 0)
+                    (1 if preq_render_ex.get("requires_main") else 0)
+                    + (1 if preq_render_ex.get("requires_green") else 0)
                 ) or 1
                 got_cnt_ex = len(thumb_files)
                 self._update_idea_record(
@@ -13311,11 +13368,11 @@ Viết lại TOÀN BỘ Stage {letter_u} (đúng các nhãn {labels}) còn kho�
                     pure_char_count=existing_pure_chars,
                     has_script=True,
                     has_seo=True,
-                    has_thumbnail=has_th_now,
+                    has_thumbnail=bool(thumb_files),
                     status="SCRIPT_DONE",
                     current_step=(
                         f"📝 Đã xong Kịch bản ({existing_pure_chars:,} chữ) + SEO + {got_cnt_ex}/{req_cnt_ex} Ảnh — Sẵn sàng Render MP4"
-                        if (has_th_now and not auto_produce_video)
+                        if (has_render_th_now and not auto_produce_video)
                         else (
                             f"⛔ Thiếu {', '.join(missing_after_ex)} — Chưa thể Render MP4"
                             if not has_th_now
@@ -13556,8 +13613,8 @@ Viết lại TOÀN BỘ Stage {letter_u} (đúng các nhãn {labels}) còn kho�
 
                     from backend.renderer import check_render_thumbnail_prerequisites
 
-                    job_tm_leg = self._get_idea_thumb_mode(
-                        ma_id=ma_id, idea=idea, thumb_mode=thumb_mode
+                    job_tm_leg = self._resolve_project_saved_thumb_mode(
+                        ma_id=ma_id, idea=idea, fallback_thumb_mode=thumb_mode
                     )
                     final_proj_dir_leg = (
                         getattr(self, "final_video_dir", None) or self.projects_dir
@@ -13568,6 +13625,7 @@ Viết lại TOÀN BỘ Stage {letter_u} (đúng các nhãn {labels}) còn kho�
                         proj_name=ma_id,
                         channel_key=channel_key_legacy,
                         thumb_mode=job_tm_leg,
+                        require_main_thumb=True,
                     )
                     if not preq_leg.get("ok") and not self.should_stop:
                         try:
@@ -13590,14 +13648,23 @@ Viết lại TOÀN BỘ Stage {letter_u} (đúng các nhãn {labels}) còn kho�
                             proj_name=ma_id,
                             channel_key=channel_key_legacy,
                             thumb_mode=job_tm_leg,
+                            require_main_thumb=True,
                         )
 
+                    preq_render_leg = check_render_thumbnail_prerequisites(
+                        proj_dir=proj_dir,
+                        final_proj_dir=final_proj_dir_leg,
+                        proj_name=ma_id,
+                        channel_key=channel_key_legacy,
+                        thumb_mode=job_tm_leg,
+                        require_main_thumb=False,
+                    )
                     thumb_files_leg = [
                         p
                         for p in (preq_leg.get("thumbnail_path"), preq_leg.get("green_path"))
                         if p
                     ]
-                    has_th_leg = bool(preq_leg.get("ok"))
+                    has_th_leg = bool(preq_render_leg.get("ok"))
                     is_ready_leg = release_record.get("release_decision") == DECISION_READY
 
                     self._update_idea_record(
@@ -13606,7 +13673,7 @@ Viết lại TOÀN BỘ Stage {letter_u} (đúng các nhãn {labels}) còn kho�
                         pure_char_count=total_pure,
                         has_script=True,
                         has_seo=True,
-                        has_thumbnail=has_th_leg,
+                        has_thumbnail=bool(thumb_files_leg),
                         completed_parts_count=3,
                         missing_parts=[],
                         status="SCRIPT_DONE",
@@ -13614,7 +13681,7 @@ Viết lại TOÀN BỘ Stage {letter_u} (đúng các nhãn {labels}) còn kho�
                             f"✅ Đã sửa xong kịch bản cũ ({total_pure:,} chữ) & ĐẠT QA 2 vòng"
                             if (is_ready_leg and has_th_leg)
                             else (
-                                f"⛔ Đã sửa xong QA ({total_pure:,} chữ) nhưng thiếu Thumbnail/Nền Xanh — Chưa thể Render MP4"
+                                f"⛔ Đã sửa xong QA ({total_pure:,} chữ) nhưng thiếu THUMBNAIL-NENXANH.png — Chưa thể Render MP4"
                                 if is_ready_leg
                                 else f"⛔ Sửa kịch bản cũ chưa đạt QA: {'; '.join((release_record.get('reasons') or [])[:1])}"
                             )
@@ -14462,12 +14529,13 @@ Viết lại TOÀN BỘ Stage {letter_u} (đúng các nhãn {labels}) còn kho�
                 proj_name=ma_id,
                 channel_key=job_ck_s7,
                 thumb_mode=job_tm_s7,
+                require_main_thumb=True,
             )
 
             # KIỂM TRA LẠI SAU KHI XONG: Nếu thiếu ảnh theo chế độ đã chọn -> Thử bù 1 vòng trên nick dự phòng
             if not preq_after_s7.get("ok") and not self.should_stop:
                 missing_s7_str = ", ".join(
-                    preq_after_s7.get("missing") or ["THUMBNAIL.png"]
+                    preq_after_s7.get("missing") or ["THUMBNAIL-NENXANH.png"]
                 )
                 self._emit(
                     current_ma_id=ma_id,
@@ -14492,8 +14560,17 @@ Viết lại TOÀN BỘ Stage {letter_u} (đúng các nhãn {labels}) còn kho�
                     proj_name=ma_id,
                     channel_key=job_ck_s7,
                     thumb_mode=job_tm_s7,
+                    require_main_thumb=True,
                 )
 
+            preq_render_s7 = check_render_thumbnail_prerequisites(
+                proj_dir=proj_dir,
+                final_proj_dir=final_proj_dir_s7,
+                proj_name=ma_id,
+                channel_key=job_ck_s7,
+                thumb_mode=job_tm_s7,
+                require_main_thumb=False,
+            )
             thumbnail_paths = [
                 p
                 for p in (
@@ -14503,7 +14580,8 @@ Viết lại TOÀN BỘ Stage {letter_u} (đúng các nhãn {labels}) còn kho�
                 if p
             ]
             has_all_thumbs_s7 = bool(preq_after_s7.get("ok"))
-            missing_after_s7 = preq_after_s7.get("missing") or []
+            has_render_thumbs_s7 = bool(preq_render_s7.get("ok"))
+            missing_after_s7 = preq_render_s7.get("missing") or []
             # Kịch bản trượt cổng kiểm định (ví dụ sai độ dài) thì không được báo "Hoàn tất".
             qa_block_reason_s7 = ""
             try:
@@ -14519,11 +14597,11 @@ Viết lại TOÀN BỘ Stage {letter_u} (đúng các nhãn {labels}) còn kho�
                 ma_id,
                 has_seo=True,
                 thumb_mode=job_tm_s7,
-                has_thumbnail=has_all_thumbs_s7,
+                has_thumbnail=bool(thumbnail_paths),
             )
 
             # ------------------------------------------------------------------
-            # BƯỚC 8 (AUTO-HANDOFF): ĐẨY SANG TẠO VOICE / RENDER VIDEO (CHẶN NẾU THIẾU ẢNH BẮT BUỘC)
+            # BƯỚC 8 (AUTO-HANDOFF): ĐẨY SANG TẠO VOICE / RENDER VIDEO (CHỈ CHẶN NẾU THIẾU THUMBNAIL-NENXANH.png KHI DÙNG NHÂN VẬT NỀN XANH)
             # ------------------------------------------------------------------
             video_triggered = False
             if (
@@ -14532,7 +14610,7 @@ Viết lại TOÀN BỘ Stage {letter_u} (đúng các nhãn {labels}) còn kho�
                 and not defer_video_handoff
                 and self.video_pipeline is not None
             ):
-                if has_all_thumbs_s7:
+                if has_render_thumbs_s7:
                     self._emit(
                         current_step=(
                             "Auto-Handoff -> Tạo Voice GPU (Chưa Render)"
@@ -14541,9 +14619,9 @@ Viết lại TOÀN BỘ Stage {letter_u} (đúng các nhãn {labels}) còn kho�
                         ),
                         progress=97.0,
                         message=(
-                            f"[{ma_id}] 🎙️ Kịch bản ({total_pure:,} chữ), SEO & {len(thumbnail_paths)} ảnh bắt buộc đã đủ! Đang đẩy sang tạo Voice GPU (Chưa Render MP4)..."
+                            f"[{ma_id}] 🎙️ Kịch bản ({total_pure:,} chữ), SEO & ảnh Render đã sẵn sàng! Đang đẩy sang tạo Voice GPU (Chưa Render MP4)..."
                             if voice_only
-                            else f"[{ma_id}] 🚀 Kịch bản ({total_pure:,} chữ), SEO & {len(thumbnail_paths)} ảnh bắt buộc đã đủ! Đang đẩy sang Render Video..."
+                            else f"[{ma_id}] 🚀 Kịch bản ({total_pure:,} chữ), SEO & ảnh Render đã sẵn sàng! Đang đẩy sang Render Video..."
                         ),
                     )
                     video_triggered = self._enqueue_or_start_video_job(
@@ -14555,7 +14633,7 @@ Viết lại TOÀN BỘ Stage {letter_u} (đúng các nhãn {labels}) còn kho�
                         thumb_mode=job_tm_s7,
                     )
                 else:
-                    missing_lbl_s7 = ", ".join(missing_after_s7)
+                    missing_lbl_s7 = ", ".join(missing_after_s7 or ["THUMBNAIL-NENXANH.png"])
                     self._update_idea_record(
                         ma_id,
                         status="SCRIPT_DONE",
@@ -14567,24 +14645,24 @@ Viết lại TOÀN BỘ Stage {letter_u} (đúng các nhãn {labels}) còn kho�
                         current_ma_id=ma_id,
                         current_step=f"⛔ Chặn Render — Thiếu {missing_lbl_s7}",
                         progress=98.0 if self.is_running else 100.0,
-                        message=f"[{ma_id}] ⛔ CHẶN RENDER MP4: Thiếu {missing_lbl_s7}. Hệ thống KHÔNG tiến hành render khi chưa tạo được đủ ảnh!",
+                        message=f"[{ma_id}] ⛔ CHẶN RENDER MP4: Thiếu {missing_lbl_s7}. Hệ thống KHÔNG tiến hành render khi chưa có ảnh nhân vật nền xanh!",
                     )
             else:
                 req_cnt_s7 = (
-                    (1 if preq_after_s7.get("requires_main") else 0)
-                    + (1 if preq_after_s7.get("requires_green") else 0)
+                    (1 if preq_render_s7.get("requires_main") else 0)
+                    + (1 if preq_render_s7.get("requires_green") else 0)
                 ) or 1
                 self._update_idea_record(
                     ma_id,
                     status="SCRIPT_DONE",
                     has_script=True,
-                    has_thumbnail=has_all_thumbs_s7,
+                    has_thumbnail=bool(thumbnail_paths),
                     current_step=(
                         f"⛔ Kịch bản chưa đạt kiểm định ({qa_block_reason_s7[:80]}) — Bấm Viết lại"
                         if qa_block_reason_s7
                         else (
                             f"📝 Đã xong Kịch bản ({total_pure:,} chữ) & {len(thumbnail_paths)}/{req_cnt_s7} Ảnh — Sẵn sàng Render MP4"
-                            if has_all_thumbs_s7
+                            if has_render_thumbs_s7
                             else f"⛔ Đã xong Kịch bản nhưng thiếu {', '.join(missing_after_s7)} — Chưa thể Render MP4"
                         )
                     ),
@@ -14807,8 +14885,8 @@ Viết lại TOÀN BỘ Stage {letter_u} (đúng các nhãn {labels}) còn kho�
 
             idea = ideas_map.get(mid) or {"ma_id": mid}
             job_ck = self._get_idea_channel_key(ma_id=mid, idea=idea)
-            job_tm = self._get_idea_thumb_mode(
-                ma_id=mid, idea=idea, thumb_mode=thumb_mode
+            job_tm = self._resolve_project_saved_thumb_mode(
+                ma_id=mid, idea=idea, fallback_thumb_mode=thumb_mode
             )
             final_proj_dir = (
                 getattr(self, "final_video_dir", None) or self.projects_dir
@@ -14819,6 +14897,7 @@ Viết lại TOÀN BỘ Stage {letter_u} (đúng các nhãn {labels}) còn kho�
                 proj_name=mid,
                 channel_key=job_ck,
                 thumb_mode=job_tm,
+                require_main_thumb=False,
             )
             has_local_profiles = (self.root_dir / "config" / "browser_profiles").exists()
             if (
@@ -14840,7 +14919,7 @@ Viết lại TOÀN BỘ Stage {letter_u} (đúng các nhãn {labels}) còn kho�
                 except Exception:
                     has_logged_acc = False
                 if has_logged_acc:
-                    missing_try = ", ".join(preq.get("missing") or ["THUMBNAIL.png"])
+                    missing_try = ", ".join(preq.get("missing") or ["THUMBNAIL-NENXANH.png"])
                     self._emit(
                         current_ma_id=mid,
                         current_step=f"🎨 Tự động mở ChatGPT tạo bù {missing_try} trước khi Render...",
@@ -14850,7 +14929,7 @@ Viết lại TOÀN BỘ Stage {letter_u} (đúng các nhãn {labels}) còn kho�
                     try:
                         self.ensure_project_thumbnail_with_failover_sync(
                             ma_id=mid,
-                            thumb_mode=job_tm,
+                            thumb_mode="green_only" if preq.get("requires_green") else job_tm,
                             max_failover_rounds=2,
                         )
                     except Exception as e_auto_th:
@@ -14865,9 +14944,10 @@ Viết lại TOÀN BỘ Stage {letter_u} (đúng các nhãn {labels}) còn kho�
                         proj_name=mid,
                         channel_key=job_ck,
                         thumb_mode=job_tm,
+                        require_main_thumb=False,
                     )
             if not preq.get("ok"):
-                missing_lbl = ", ".join(preq.get("missing") or ["THUMBNAIL.png"])
+                missing_lbl = ", ".join(preq.get("missing") or ["THUMBNAIL-NENXANH.png"])
                 skipped_missing_thumbnails.append(f"{mid} (thiếu {missing_lbl})")
                 log_warn(
                     "VIDEO",
@@ -14904,7 +14984,9 @@ Viết lại TOÀN BỘ Stage {letter_u} (đúng các nhãn {labels}) còn kho�
 
             if mid in ideas_map:
                 ideas_map[mid]["has_script"] = True
-                ideas_map[mid]["has_thumbnail"] = True
+                ideas_map[mid]["has_thumbnail"] = bool(
+                    preq.get("thumbnail_path") or preq.get("green_path")
+                )
                 ideas_map[mid]["thumb_mode"] = job_tm
                 ideas_map[mid]["pure_char_count"] = sc_chars
                 ideas_map[mid]["status"] = "VOICE_QUEUED" if voice_only else "VIDEO_QUEUED"
@@ -14933,11 +15015,11 @@ Viết lại TOÀN BỘ Stage {letter_u} (đúng các nhãn {labels}) còn kho�
         if not jobs_to_push:
             if skipped_missing_thumbnails:
                 msg = (
-                    f"⛔ KHÔNG THỂ RENDER MP4: Thiếu ảnh bắt buộc ở "
-                    f"{', '.join(skipped_missing_thumbnails)}. Phải tạo đủ Thumbnail & Ảnh nền xanh trước khi Render!"
+                    f"⛔ KHÔNG THỂ RENDER MP4: Thiếu ảnh nhân vật nền xanh bắt buộc ở "
+                    f"{', '.join(skipped_missing_thumbnails)}. Phải tạo ảnh nền xanh 9:16 (THUMBNAIL-NENXANH.png) trước khi Render!"
                 )
                 self._emit(
-                    current_step="⛔ Chặn Render — Thiếu Thumbnail / Nền Xanh",
+                    current_step="⛔ Chặn Render — Thiếu Ảnh Nền Xanh",
                     message=msg,
                 )
             elif skipped_qa_blocked:
@@ -15085,12 +15167,28 @@ Viết lại TOÀN BỘ Stage {letter_u} (đúng các nhãn {labels}) còn kho�
                 if not clean_ids:
                     return
                 if thumb_mode is not None and str(thumb_mode).strip():
-                    try:
-                        self.set_ideas_thumb_mode(thumb_mode, ma_ids=clean_ids)
-                    except Exception:
-                        pass
+                    # Không ghi đè thumb_mode của các dự án đã có sẵn kịch bản & chế độ ảnh riêng (VD: lô green_only nhập từ ngoài)
+                    ideas_now_tm = {
+                        str(it.get("ma_id", "")).strip(): it
+                        for it in self.load_saved_ideas()
+                        if it.get("ma_id")
+                    }
+                    ids_to_apply_tm = []
+                    for mid_tm in clean_ids:
+                        has_sc_tm, _, _ = self.has_valid_script_on_disk(mid_tm)
+                        saved_it_tm = ideas_now_tm.get(mid_tm) or {}
+                        has_own_tm = bool(str(saved_it_tm.get("thumb_mode") or "").strip())
+                        if not (has_sc_tm and has_own_tm):
+                            ids_to_apply_tm.append(mid_tm)
+                    if ids_to_apply_tm:
+                        try:
+                            self.set_ideas_thumb_mode(thumb_mode, ma_ids=ids_to_apply_tm)
+                        except Exception:
+                            pass
 
-                # Phân loại: Mã nào ĐÃ CÓ đủ bộ (Kịch bản + SEO + Thumbnail) vs Mã nào CẦN VIẾT / BỔ SUNG / VIẾT LẠI
+                # Phân loại: Mã nào ĐÃ CÓ đủ bộ (Kịch bản + SEO + Ảnh) vs Mã nào CẦN VIẾT / BỔ SUNG / VIẾT LẠI
+                from backend.renderer import check_render_thumbnail_prerequisites
+
                 already_scripted_ids: List[str] = []
                 need_script_ids: List[str] = []
                 dispatched_video_ids: set = set()
@@ -15100,11 +15198,34 @@ Viết lại TOÀN BỘ Stage {letter_u} (đúng các nhãn {labels}) còn kho�
                         need_script_ids.append(mid)
                         continue
                     has_sc, _, _ = self.has_valid_script_on_disk(mid)
-                    mid_tm = self._get_idea_thumb_mode(mid, thumb_mode=thumb_mode)
+                    mid_tm = self._resolve_project_saved_thumb_mode(
+                        ma_id=mid, fallback_thumb_mode=thumb_mode
+                    )
                     has_th, has_s, _ = self.has_thumbnail_and_seo_on_disk(
                         mid, thumb_mode=mid_tm
                     )
-                    if has_sc and has_th and has_s and not self._script_needs_reaudit(mid):
+                    # Khi chạy Render (auto_produce_video=True), thiếu THUMBNAIL.png 16:9 không chặn Render nếu đã có đủ ảnh Render MP4
+                    can_render_now = False
+                    if auto_produce_video and has_sc and has_s:
+                        mid_ck = self._get_idea_channel_key(ma_id=mid)
+                        preq_mid = check_render_thumbnail_prerequisites(
+                            proj_dir=self.projects_dir / mid,
+                            final_proj_dir=(
+                                getattr(self, "final_video_dir", None) or self.projects_dir
+                            )
+                            / mid,
+                            proj_name=mid,
+                            channel_key=mid_ck,
+                            thumb_mode=mid_tm,
+                            require_main_thumb=False,
+                        )
+                        can_render_now = bool(preq_mid.get("ok"))
+                    if (
+                        has_sc
+                        and has_s
+                        and (has_th or can_render_now)
+                        and not self._script_needs_reaudit(mid)
+                    ):
                         already_scripted_ids.append(mid)
                     else:
                         need_script_ids.append(mid)

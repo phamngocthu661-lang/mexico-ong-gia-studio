@@ -1382,18 +1382,49 @@ def resolve_project_thumb_mode(
     return "both"
 
 
+def _is_script_green_character_enabled(
+    channel_key: str = "padre_mx",
+    root_dir: Optional[Path] = None,
+) -> bool:
+    """Kiểm tra chỉ-đọc xem key hiện tại có bật lớp nhân vật nền xanh 9:16 khi Render Video hay không."""
+    ck = str(channel_key or "padre_mx").strip().lower()
+    if ck in ("homeless", "mafia"):
+        return False
+    base = Path(root_dir) if root_dir else get_root_dir()
+    cfg_dir = base / "config"
+    for cand in (
+        cfg_dir / f"video_layout_{ck}.json",
+        cfg_dir / "video_layout_padre_mx.json",
+        cfg_dir / "video_layout_config.json",
+        base / "assets" / "default_layouts" / f"video_layout_{ck}.json",
+    ):
+        if cand.exists():
+            try:
+                data = json.loads(cand.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and isinstance(
+                    data.get("script_green_character"), dict
+                ):
+                    return bool(data["script_green_character"].get("enabled", True))
+            except Exception:
+                pass
+    return True
+
+
 def check_render_thumbnail_prerequisites(
     proj_dir: Path,
     final_proj_dir: Optional[Path] = None,
     proj_name: str = "",
     channel_key: str = "padre_mx",
     thumb_mode: Optional[str] = None,
+    require_main_thumb: bool = False,
 ) -> Dict[str, Any]:
     """
-    Chốt chặn kiểm tra điều kiện ảnh BẮT BUỘC trước khi cho phép Render Video MP4:
-    - Key `padre_mx` chế độ `both`: BẮT BUỘC phải có đủ `THUMBNAIL.png` VÀ `THUMBNAIL-NENXANH.png` (9:16 sạch).
-    - Key `padre_mx` chế độ `green_only`: Chỉ cần `THUMBNAIL-NENXANH.png` (9:16 sạch) để gắn nhân vật vào video.
-    - Key `homeless` / `mafia`: Bắt buộc phải có `THUMBNAIL.png` (không dùng ảnh nền xanh theo quy chuẩn Preview).
+    Chốt chặn kiểm tra điều kiện ảnh trước khi Render Video MP4 (hoặc kiểm tra đủ bộ YouTube khi `require_main_thumb=True`):
+    - Render Video MP4 (`require_main_thumb=False`, mặc định):
+      + KHÔNG bắt buộc `THUMBNAIL.png` (16:9). Nếu có sẵn trên đĩa vẫn tự đồng bộ đường dẫn để đóng gói kèm sau khi Render xong; thiếu vẫn cho Render bình thường.
+      + Chỉ bắt buộc `THUMBNAIL-NENXANH.png` (9:16 sạch) khi kênh đang bật lớp nhân vật nền xanh (`padre_mx` có `script_green_character.enabled=True`).
+      + Key `homeless` / `mafia` không dùng nhân vật nền xanh nên không chặn Render MP4 dù chưa có `THUMBNAIL.png`.
+    - Kiểm tra tạo đủ ảnh YouTube (`require_main_thumb=True`): giữ nguyên kiểm tra `THUMBNAIL.png` theo `thumb_mode` (`both` vs `green_only`).
     """
     proj_dir = Path(proj_dir)
     if not proj_name:
@@ -1412,7 +1443,11 @@ def check_render_thumbnail_prerequisites(
             proj_dir=proj_dir, final_dir=final_dir, explicit_mode=thumb_mode
         )
     )
-    requires_main = True if ck in ("homeless", "mafia") else (eff_thumb_mode != "green_only")
+    requires_main = (
+        (True if ck in ("homeless", "mafia") else (eff_thumb_mode != "green_only"))
+        if require_main_thumb
+        else False
+    )
 
     target_thumb = proj_dir / "THUMBNAIL.png"
     main_thumb: Optional[Path] = None
@@ -1459,7 +1494,7 @@ def check_render_thumbnail_prerequisites(
         except Exception:
             pass
 
-    requires_green = ck not in ("homeless", "mafia")
+    requires_green = _is_script_green_character_enabled(ck)
     green_thumb: Optional[Path] = None
     if requires_green:
         target_green = proj_dir / "THUMBNAIL-NENXANH.png"
@@ -1498,7 +1533,7 @@ def check_render_thumbnail_prerequisites(
         need_desc = (
             "cặp ảnh Thumbnail + Ảnh Nền Xanh"
             if (requires_main and requires_green)
-            else ("ảnh nền xanh 9:16 (THUMBNAIL-NENXANH.png)" if requires_green else "ảnh Thumbnail")
+            else ("ảnh nhân vật nền xanh 9:16 (THUMBNAIL-NENXANH.png)" if requires_green else "ảnh Thumbnail")
         )
         reason = (
             f"[{proj_name}] Không thể Render MP4 vì còn thiếu: {', '.join(missing)}. "
