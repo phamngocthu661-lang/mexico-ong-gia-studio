@@ -1857,6 +1857,7 @@ def _build_grouped_sentence_batches(
     target_chars: int = 210,
     max_chars: int = 260,
     max_group_size: int = 3,
+    avoid_dialogue_boundary: bool = True,
 ) -> List[List[int]]:
     """Gom các câu ngắn liền kề thành cụm 180-260 ký tự để giảm số lượt forward GPU mà vẫn chẻ lại 1-to-1 được."""
     if not indices_to_run:
@@ -1865,6 +1866,7 @@ def _build_grouped_sentence_batches(
     groups: List[List[int]] = []
     cur_grp: List[int] = []
     cur_chars = 0
+    _dialogue_prefixes = ("—", "-", "«", '"', "“")
 
     for idx in ordered:
         s_txt = (sentences[idx] or "").strip()
@@ -1874,13 +1876,22 @@ def _build_grouped_sentence_batches(
             cur_chars = s_len
             continue
 
+        prev_txt = (sentences[cur_grp[-1]] or "").strip()
+        has_dialogue = avoid_dialogue_boundary and (
+            s_txt.startswith(_dialogue_prefixes)
+            or prev_txt.startswith(_dialogue_prefixes)
+            or any((sentences[g] or "").strip().startswith(_dialogue_prefixes) for g in cur_grp)
+        )
+        eff_max_group = min(max_group_size, 2) if has_dialogue else max_group_size
+        eff_max_chars = min(max_chars, 160) if has_dialogue else max_chars
+        eff_target = min(target_chars, 120) if has_dialogue else target_chars
         is_contiguous = idx == (cur_grp[-1] + 1)
         projected = cur_chars + 1 + s_len
         if (
             is_contiguous
-            and len(cur_grp) < max_group_size
-            and projected <= max_chars
-            and (cur_chars < target_chars or s_len < 110)
+            and len(cur_grp) < eff_max_group
+            and projected <= eff_max_chars
+            and (cur_chars < eff_target or s_len < 110)
         ):
             cur_grp.append(idx)
             cur_chars = projected
@@ -3112,69 +3123,74 @@ class VoiceStudioService:
 
             if enable_group_chunking:
                 groups = _build_grouped_sentence_batches(sentences, indices_to_run)
-                for b_start in range(0, len(groups), batch_sz):
-                    b_groups = groups[b_start : b_start + batch_sz]
-                    b_texts = [" ".join(sentences[i] for i in grp) for grp in b_groups]
-                    if progress_callback:
-                        overall_done = len(cached_durations)
-                        pct = round((overall_done / max(1, total_sentences)) * 90.0, 1)
-                        progress_callback(
-                            pct,
-                            f"{tag_prefix} đang tạo cụm ({min(total_in_pass, done_in_pass + 1)}/{total_in_pass}): {b_texts[0][:22]}...",
-                        )
-                    try:
-                        audios = self.model.generate(
-                            text=b_texts,
-                            language=lang_code,
-                            voice_clone_prompt=clone_prompt,
-                            num_step=step_count,
-                        )
-                    except RuntimeError as e:
-                        if "out of memory" in str(e).lower() and torch.cuda.is_available():
-                            torch.cuda.empty_cache()
-                            audios = []
-                            for bt in b_texts:
-                                a = self.model.generate(
-                                    text=bt,
-                                    language=lang_code,
-                                    voice_clone_prompt=clone_prompt,
-                                    num_step=step_count,
-                                )
-                                audios.append(a[0])
-                        else:
-                            raise
-
-                    fallback_indices: List[int] = []
-                    for grp, wav_out in zip(b_groups, audios):
-                        wav_cpu = wav_out.detach().cpu()
-                        if wav_cpu.dim() == 1:
-                            wav_cpu = wav_cpu.unsqueeze(0)
-                        if len(grp) == 1:
-                            _save_single_sentence_wav(grp[0], wav_cpu)
-                            done_in_pass += 1
-                            continue
-                        try:
-                            grp_texts = [sentences[i] for i in grp]
-                            pieces = split_waveform_for_group(
-                                wav_cpu, grp_texts, sample_rate
+                for w_start in range(0, len(groups), win_sz):
+                    win_groups = sorted(
+                        groups[w_start : w_start + win_sz],
+                        key=lambda grp: sum(len(sentences[i]) for i in grp),
+                    )
+                    win_fallback_indices: List[int] = []
+                    for b_start in range(0, len(win_groups), batch_sz):
+                        b_groups = win_groups[b_start : b_start + batch_sz]
+                        b_texts = [" ".join(sentences[i] for i in grp) for grp in b_groups]
+                        if progress_callback:
+                            overall_done = len(cached_durations)
+                            pct = round((overall_done / max(1, total_sentences)) * 90.0, 1)
+                            progress_callback(
+                                pct,
+                                f"{tag_prefix} đang tạo cụm ({min(total_in_pass, done_in_pass + 1)}/{total_in_pass}): {b_texts[0][:22]}...",
                             )
-                            if len(pieces) != len(grp):
-                                fallback_indices.extend(grp)
+                        try:
+                            audios = self.model.generate(
+                                text=b_texts,
+                                language=lang_code,
+                                voice_clone_prompt=clone_prompt,
+                                num_step=step_count,
+                            )
+                        except RuntimeError as e:
+                            if "out of memory" in str(e).lower() and torch.cuda.is_available():
+                                torch.cuda.empty_cache()
+                                audios = []
+                                for bt in b_texts:
+                                    a = self.model.generate(
+                                        text=bt,
+                                        language=lang_code,
+                                        voice_clone_prompt=clone_prompt,
+                                        num_step=step_count,
+                                    )
+                                    audios.append(a[0])
                             else:
-                                for s_idx, piece_wav in zip(grp, pieces):
-                                    _save_single_sentence_wav(s_idx, piece_wav)
-                                    done_in_pass += 1
-                        except Exception:
-                            fallback_indices.extend(grp)
+                                raise
 
-                    if fallback_indices:
+                        for grp, wav_out in zip(b_groups, audios):
+                            wav_cpu = wav_out.detach().cpu()
+                            if wav_cpu.dim() == 1:
+                                wav_cpu = wav_cpu.unsqueeze(0)
+                            if len(grp) == 1:
+                                _save_single_sentence_wav(grp[0], wav_cpu)
+                                done_in_pass += 1
+                                continue
+                            try:
+                                grp_texts = [sentences[i] for i in grp]
+                                pieces = split_waveform_for_group(
+                                    wav_cpu, grp_texts, sample_rate
+                                )
+                                if len(pieces) != len(grp):
+                                    win_fallback_indices.extend(grp)
+                                else:
+                                    for s_idx, piece_wav in zip(grp, pieces):
+                                        _save_single_sentence_wav(s_idx, piece_wav)
+                                        done_in_pass += 1
+                            except Exception:
+                                win_fallback_indices.extend(grp)
+
+                    if win_fallback_indices:
                         _synthesize_sentence_indices_1to1(
-                            fallback_indices,
+                            win_fallback_indices,
                             step_count=step_count,
                             tag_prefix=tag_prefix,
                             enable_group_chunking=False,
                         )
-                        done_in_pass += len(fallback_indices)
+                        done_in_pass += len(win_fallback_indices)
 
                     try:
                         manifest_path.write_text(

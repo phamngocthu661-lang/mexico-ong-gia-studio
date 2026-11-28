@@ -1,8 +1,8 @@
 {
-  "version": "V2.2.11",
-  "build_number": 231,
-  "released_at": "2026-11-28 21:59:29",
+  "version": "V2.2.12",
+  "build_number": 232,
+  "released_at": "2026-11-28 23:58:20",
   "repo": "phamngocthu661-lang/mexico-ong-gia-studio",
   "branch": "main",
-  "changelog": "V2.2.11 (Build #231): Toi uu hieu nang GPU 6GB — gom cum TTS 1-to-1 + fallback ghi WAV PCM16; stream-merge master_voice.wav tiet kiem RAM; Pre-bake Stock Cache + CUDA decode an toan; tu dong xa VRAM TTS truoc FFmpeg NVENC & gioi han luong theo VRAM; sua race condition batch_run_id cuoi lo."
+  "changelog": "V2.2.12 (Build #232): Tang toc Voice GPU (~28% so voi V2.2.10, 0 loi cat bien) va chong tut toc 6GB — sort cum theo do dai trong cua so 18 cum, empty_cache theo cua so, han che gop qua dai voi cau thoai (max 2 cau <=160 ky tu), uu tien tron GPU 6GB cho Voice AI (khong cho FFmpeg chen) va giu prompt cache."
 }

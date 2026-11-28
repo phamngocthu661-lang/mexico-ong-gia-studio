@@ -194,14 +194,17 @@ class HardwareResourceBalancer:
             if max_concurrent is not None
             else int(getattr(self, "max_concurrent_videos", default_max) or default_max)
         )
-        if current_active_tasks <= 0:
-            return True
         m = self.get_metrics(force_refresh=True)
         vram_tot = float(m.get("vram_total_mb", 0.0) or 0.0)
+        if active_voice_jobs > 0 and 0 < vram_tot <= 6500:
+            # Trên GPU <=6.5GB VRAM, khi TTS AI đang chạy thì nhường trọn GPU/VRAM cho Voice (không mở FFmpeg chen gây swap RAM / OOM)
+            return False
+        if current_active_tasks <= 0:
+            return True
         if vram_tot > 0:
             if vram_tot <= 6500:
-                # Card 6GB (RTX 2060 / GTX 1060): tối đa 1 TTS + 1 Render hoặc 2 Render độc lập (khi đã xả model TTS)
-                eff_max = min(eff_max, 2 if active_voice_jobs <= 0 else 1)
+                # Card 6GB (RTX 2060 / GTX 1060): tối đa 2 Render song song sau khi Voice hoàn tất
+                eff_max = min(eff_max, 2)
             elif vram_tot <= 9000:
                 eff_max = min(eff_max, 3)
         if current_active_tasks >= eff_max:
@@ -1926,18 +1929,26 @@ class ProductionPipeline:
                         )
                         time.sleep(1.5)
 
-                    # Trước khi khởi chạy FFmpeg NVENC / DeepLabV3 trên card <=7GB VRAM:
-                    # Nếu không có job khác đang tổng hợp Voice GPU hoặc đang chờ đọc Voice -> xả sạch model TTS để nhường trọn 6GB VRAM!
+                    # Trước khi khởi chạy FFmpeg NVENC / DeepLabV3 trên card <=7.5GB VRAM:
+                    # Chỉ xả trọng số TTS khi VRAM trống thực sự cạn (<1.8GB hoặc >=68%) và không có job Voice chờ,
+                    # đồng thời giữ lại prompt cache nhẹ để video sau không phải giải mã lại sample.wav.
                     try:
-                        hw_pre_render = self.resource_balancer.get_metrics(force_refresh=False)
+                        hw_pre_render = self.resource_balancer.get_metrics(force_refresh=True)
                         vram_tot_mb = float(hw_pre_render.get("vram_total_mb", 0.0) or 0.0)
-                        if 0 < vram_tot_mb <= 7500 and hasattr(self.voice_service, "unload_engine"):
+                        vram_free_mb = float(hw_pre_render.get("vram_free_mb", 0.0) or 0.0)
+                        vram_pct_val = float(hw_pre_render.get("vram_percent", 0.0) or 0.0)
+                        need_vram_reclaim = (vram_free_mb > 0 and vram_free_mb < 1800.0) or (vram_pct_val >= 68.0)
+                        if (
+                            0 < vram_tot_mb <= 7500
+                            and need_vram_reclaim
+                            and hasattr(self.voice_service, "unload_engine")
+                        ):
                             with self.lock:
                                 has_voice_waiting = bool(self.pending_jobs) or self.active_voice_jobs > 0
                             if not has_voice_waiting and not self.voice_synth_lock.locked():
-                                if self.voice_service.unload_engine(clear_prompt_cache=True):
+                                if self.voice_service.unload_engine(clear_prompt_cache=False):
                                     log_info(
-                                        f"🧹 [{proj_name}] Đã xả sạch Model TTS khỏi VRAM trước khi chạy FFmpeg NVENC.",
+                                        f"🧹 [{proj_name}] VRAM trống thấp ({vram_free_mb:.0f}MB) -> Đã xả Model TTS khỏi VRAM trước khi chạy FFmpeg NVENC.",
                                         category="VOICE",
                                         project_id=proj_name,
                                     )
