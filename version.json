@@ -1,8 +1,8 @@
 {
-  "version": "V2.2.14",
-  "build_number": 234,
-  "released_at": "2026-11-29 01:38:27",
+  "version": "V2.2.15",
+  "build_number": 235,
+  "released_at": "2026-11-29 14:34:31",
   "repo": "phamngocthu661-lang/mexico-ong-gia-studio",
   "branch": "main",
-  "changelog": "V2.2.14: Tang toc quet load thu muc 100-300 du an (chuyen sinh 7 anh nen xanh sang luc Render thay vi luc quet thu muc, them cache kiem tra anh nen xanh va fast-path doc kich ban, bo quet lap 2 luot va xoa spam log)"
+  "changelog": "V2.2.15: Fix Voice GPU cham 10 tieng (tranh tran VRAM 6GB sang Shared RAM voi CAP-170-G2 & Watchdog RTF/VRAM, co lap Voice khoi FFmpeg, khoa chay nham Python CPU, bo chan tai Stock truoc Voice, log chi tiet RTF & VRAM)"
 }

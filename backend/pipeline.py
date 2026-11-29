@@ -179,13 +179,14 @@ class HardwareResourceBalancer:
         current_active_tasks: int,
         max_concurrent: Optional[int] = None,
         active_voice_jobs: int = 0,
+        active_ffmpeg_jobs: int = 0,
     ) -> bool:
         """
         Kiểm tra xem máy còn khoảng trống tài nguyên (CPU, RAM, GPU Core/NVENC và VRAM)
-        để đẩy thêm luồng chạy song song mà không bị tràn VRAM gây treo máy:
-        - Tự động giới hạn trần song song an toàn theo dung lượng VRAM thực tế của GPU (<=6.5GB tối đa 2 luồng; nếu đang chạy TTS GPU thì chỉ mở tối đa 1 luồng FFmpeg NVENC gối đầu).
-        - Chế độ Full 100% (`full_100`): ngưỡng CPU/GPU < 90%, RAM < 92%, VRAM < 86%, dư tối thiểu 850MB VRAM.
-        - Chế độ 70% (`work_70`): Tối đa 3 luồng, ngưỡng CPU/GPU < 70%, RAM < 84%, VRAM < 76%, dư tối thiểu 1000MB VRAM.
+        để đẩy thêm luồng chạy song song mà không bị tràn VRAM sang Shared GPU Memory:
+        - Trên GPU <=7.5GB VRAM (card 6GB GTX 1060 / RTX 2060): tuyệt đối KHÔNG cho Voice AI và FFmpeg NVENC/DeepLabV3
+          chạy đè lên nhau cùng lúc (`active_voice_jobs > 0` chặn FFmpeg, `active_ffmpeg_jobs > 0` chặn Voice).
+        - Sau khi Voice xong toàn bộ trên card 6GB, cho phép tối đa 2 luồng FFmpeg song song nếu VRAM trống đủ.
         """
         perf_mode = getattr(self, "performance_mode", "full_100")
         default_max = 3 if perf_mode == "work_70" else 5
@@ -196,9 +197,10 @@ class HardwareResourceBalancer:
         )
         m = self.get_metrics(force_refresh=True)
         vram_tot = float(m.get("vram_total_mb", 0.0) or 0.0)
-        if active_voice_jobs > 0 and 0 < vram_tot <= 6500:
-            # Trên GPU <=6.5GB VRAM, khi TTS AI đang chạy thì nhường trọn GPU/VRAM cho Voice (không mở FFmpeg chen gây swap RAM / OOM)
-            return False
+        if 0 < vram_tot <= 7500:
+            if active_voice_jobs > 0 or active_ffmpeg_jobs > 0:
+                # Trên GPU <=7.5GB VRAM, cô lập hoàn toàn Voice AI với FFmpeg NVENC/DeepLabV3 để tránh tràn sang Shared RAM (chậm 20x-50x)
+                return False
         if current_active_tasks <= 0:
             return True
         if vram_tot > 0:
@@ -1085,7 +1087,7 @@ class ProductionPipeline:
             if has_render_job:
                 if stock_selection in ("auto_download", "local_available"):
                     self.stock_manager.set_stock_source_mode(stock_selection)
-                # Quét kho Stock có sẵn trên máy
+                # Quét nhanh kho Stock có sẵn; KHÔNG chặn đồng bộ trước Voice để các job bắt đầu Voice AI ngay lập tức
                 st_info = self.stock_manager.scan_and_update_inventory()
                 active_stock_mode = self.stock_manager.get_stock_source_mode()
                 if (
@@ -1094,12 +1096,8 @@ class ProductionPipeline:
                     and float(st_info.get("available_raw_hours", 0.0)) < 0.5
                 ):
                     log_info(
-                        f"🌐 [Chế độ 1: Stock Tải Về] Kho STOOK hiện có {st_info.get('available_raw_hours', 0.0)}h. Đang tự động tải bù Stock từ Pexels/Pixabay/YouTube...",
+                        f"🌐 [Chế độ 1: Stock Tải Về] Kho STOOK hiện có {st_info.get('available_raw_hours', 0.0)}h. Ưu tiên chạy Voice AI trước và tự tải bù Stock ngay trước bước ghép MP4 (không chặn chờ trước Voice).",
                         category="STOCK",
-                    )
-                    self.stock_manager.ensure_minimum_stock_hours(
-                        target_hours=min(max(1.5, float(target_stock_hours or 30.0)), 2.0),
-                        slice_minutes=30,
                     )
 
             def _update_overall_progress(latest_msg: str, stage_name: str):
@@ -1581,19 +1579,25 @@ class ProductionPipeline:
                         job_pct = round(2.0 + (pct * 0.45), 1)
                         with self.lock:
                             progress_map[proj_name] = job_pct
+                        vs_dev = str(
+                            getattr(self.voice_service, "device", "cuda") or "cuda"
+                        ).strip().lower()
+                        is_cpu_voice = vs_dev == "cpu"
+                        dev_tag = "Voice CPU ⚠️" if is_cpu_voice else "Voice GPU [CUDA]"
+                        dev_icon = "🐢" if is_cpu_voice else "🎙️"
                         self._set_project_live_detail(
                             proj_name=proj_name,
                             stage="voice",
-                            stage_label=f"🎙️ Tạo Voice GPU [{preset_id}]",
+                            stage_label=f"{dev_icon} Tạo {dev_tag} [{preset_id}]",
                             progress=job_pct,
-                            detail=f"Voice GPU ({pct:.0f}%): {msg}",
+                            detail=f"{dev_tag} ({pct:.0f}%): {msg}",
                             job_num=job_num,
                         )
                         _update_overall_progress(f"[{proj_name}] {msg}", "voice")
                         self._update_job_card_status(
                             proj_name,
                             "VIDEO_RENDERING",
-                            f"🎙️ Voice GPU [{preset_id} {speed_val}x] ({pct:.0f}%): {msg[:48]}",
+                            f"{dev_icon} {dev_tag} [{preset_id} {speed_val}x] ({pct:.0f}%): {msg[:48]}",
                         )
 
                     if can_reuse_voice:
@@ -1648,12 +1652,27 @@ class ProductionPipeline:
                             ):
                                 raise InterruptedError("PERF_DOWNSCALE_YIELD")
                             with self.lock:
-                                curr_v = self.active_voice_jobs
-                            if self.resource_balancer.has_headroom_for_parallel_task(
-                                curr_v
-                            ):
+                                curr_ff = self.active_ffmpeg_jobs
+                            try:
+                                voice_headroom_ok = self.resource_balancer.has_headroom_for_parallel_task(
+                                    curr_ff,
+                                    active_ffmpeg_jobs=curr_ff,
+                                )
+                            except TypeError:
+                                voice_headroom_ok = self.resource_balancer.has_headroom_for_parallel_task(
+                                    curr_ff
+                                )
+                            if voice_headroom_ok:
                                 break
-                            time.sleep(1.0)
+                            self._set_project_live_detail(
+                                proj_name=proj_name,
+                                stage="waiting_gpu",
+                                stage_label="⏳ Đợi FFmpeg nhường VRAM cho Voice",
+                                progress=2.0,
+                                detail="FFmpeg đang dùng GPU 6GB — tạm chờ ghép xong để Voice chạy max tốc độ...",
+                                job_num=job_num,
+                            )
+                            time.sleep(1.5)
 
                         if self.should_stop:
                             raise InterruptedError(
@@ -1705,8 +1724,15 @@ class ProductionPipeline:
                                         0, self.active_voice_jobs - 1
                                     )
 
+                        rtf_val = voice_res.get("rtf") if isinstance(voice_res, dict) else None
+                        dev_done = str(
+                            (voice_res.get("device") if isinstance(voice_res, dict) else None)
+                            or getattr(self.voice_service, "device", "cuda")
+                            or "cuda"
+                        ).upper()
+                        rtf_suffix = f" | RTF={rtf_val}x" if rtf_val else ""
                         log_info(
-                            f"✅ Hoàn tất tạo Voice GPU [{preset_id} • {speed_val}x] & Phụ đề tại Folder Project '{assets_dir}' cho '{proj_name}' (Thời lượng: {voice_res.get('total_duration', 0) / 60:.2f} phút).",
+                            f"✅ Hoàn tất tạo Voice [{dev_done}] [{preset_id} • {speed_val}x{rtf_suffix}] & Phụ đề tại '{assets_dir}' cho '{proj_name}' (Thời lượng: {voice_res.get('total_duration', 0) / 60:.2f} phút).",
                             category="VOICE",
                             project_id=proj_name,
                         )
@@ -1932,25 +1958,25 @@ class ProductionPipeline:
                         time.sleep(1.5)
 
                     # Trước khi khởi chạy FFmpeg NVENC / DeepLabV3 trên card <=7.5GB VRAM:
-                    # Chỉ xả trọng số TTS khi VRAM trống thực sự cạn (<1.8GB hoặc >=68%) và không có job Voice chờ,
-                    # đồng thời giữ lại prompt cache nhẹ để video sau không phải giải mã lại sample.wav.
+                    # Luôn xả trọng số TTS khi không có job Voice đang chạy và VRAM trống < 2.8GB (hoặc >= 58%),
+                    # giữ prompt cache nhẹ để video sau nạp lại model sạch trên VRAM trống hoàn toàn mà không spill Shared RAM.
                     try:
                         hw_pre_render = self.resource_balancer.get_metrics(force_refresh=True)
                         vram_tot_mb = float(hw_pre_render.get("vram_total_mb", 0.0) or 0.0)
                         vram_free_mb = float(hw_pre_render.get("vram_free_mb", 0.0) or 0.0)
                         vram_pct_val = float(hw_pre_render.get("vram_percent", 0.0) or 0.0)
-                        need_vram_reclaim = (vram_free_mb > 0 and vram_free_mb < 1800.0) or (vram_pct_val >= 68.0)
+                        need_vram_reclaim = (vram_free_mb > 0 and vram_free_mb < 2800.0) or (vram_pct_val >= 58.0)
                         if (
                             0 < vram_tot_mb <= 7500
                             and need_vram_reclaim
                             and hasattr(self.voice_service, "unload_engine")
                         ):
                             with self.lock:
-                                has_voice_waiting = bool(self.pending_jobs) or self.active_voice_jobs > 0
-                            if not has_voice_waiting and not self.voice_synth_lock.locked():
+                                voice_busy_now = self.active_voice_jobs > 0
+                            if not voice_busy_now and not self.voice_synth_lock.locked():
                                 if self.voice_service.unload_engine(clear_prompt_cache=False):
                                     log_info(
-                                        f"🧹 [{proj_name}] VRAM trống thấp ({vram_free_mb:.0f}MB) -> Đã xả Model TTS khỏi VRAM trước khi chạy FFmpeg NVENC.",
+                                        f"🧹 [{proj_name}] VRAM trống thấp ({vram_free_mb:.0f}MB/{vram_tot_mb:.0f}MB) -> Đã xả Model TTS khỏi VRAM trước khi chạy FFmpeg NVENC.",
                                         category="VOICE",
                                         project_id=proj_name,
                                     )

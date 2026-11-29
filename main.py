@@ -349,15 +349,19 @@ def _ensure_preferred_python_runtime():
     """
     Nếu trên máy có nhiều phiên bản Python (ví dụ cả Python 3.14 và Python 3.11),
     tự động ưu tiên chuyển sang bản Python đã cài đặt đầy đủ thư viện & PyTorch CUDA
-    (được lưu trong python_path.txt hoặc Python311) để không bao giờ báo thiếu thư viện nhầm!
+    (được lưu trong python_path.txt hoặc Python311) để không bao giờ chạy nhầm PyTorch CPU!
     """
-    if os.environ.get("DRAMA_PYTHON_SWITCHED") == "1":
+    # Chỉ bỏ qua khi chính process này đã xác nhận xong cấu hình CUDA ở bước cha.
+    # Không tin riêng DRAMA_PYTHON_SWITCHED=1 vì OTA helper hoặc batch script bên ngoài có thể set sẵn cờ này trên Python CPU.
+    if os.environ.get("DRAMA_CUDA_CHECKED") == "1":
         return
 
     local_appdata = os.environ.get("LOCALAPPDATA") or str(
         Path.home() / "AppData" / "Local"
     )
+    home_local_appdata = str(Path.home() / "AppData" / "Local")
     candidates = []
+    saved_python_paths = set()
 
     for pf in [
         ROOT_DIR / "config" / "python_path.txt",
@@ -368,24 +372,32 @@ def _ensure_preferred_python_runtime():
             try:
                 saved = pf.read_text(encoding="utf-8").strip().strip('"')
                 if saved and os.path.exists(saved):
-                    candidates.append(saved)
+                    if saved not in candidates:
+                        candidates.append(saved)
+                    saved_python_paths.add(os.path.normcase(os.path.abspath(saved)))
             except Exception:
                 pass
 
     for std_py in [
+        str(ROOT_DIR / "venv" / "Scripts" / "python.exe"),
+        str(ROOT_DIR / ".venv" / "Scripts" / "python.exe"),
         os.path.join(local_appdata, "Programs", "Python", "Python311", "python.exe"),
+        os.path.join(home_local_appdata, "Programs", "Python", "Python311", "python.exe"),
         os.path.join(local_appdata, "Programs", "Python", "Python312", "python.exe"),
+        os.path.join(home_local_appdata, "Programs", "Python", "Python312", "python.exe"),
         os.path.join(local_appdata, "Programs", "Python", "Python310", "python.exe"),
         r"C:\Program Files\Python311\python.exe",
+        r"C:\Program Files\Python312\python.exe",
         r"C:\Python311\python.exe",
     ]:
         if os.path.exists(std_py) and std_py not in candidates:
             candidates.append(std_py)
 
     cur_exe = os.path.normcase(os.path.abspath(sys.executable))
+    # App giao diện chạy bằng Edge/Chrome --app nên không bắt buộc pywebview (tránh loại nhầm Python CUDA thiếu webview)
     probe_code = (
         "import importlib.util as u; "
-        "ok = all(u.find_spec(m) for m in ('fastapi','uvicorn','webview','torch')); "
+        "ok = all(u.find_spec(m) for m in ('fastapi','uvicorn','torch','torchaudio')); "
         "import sys; "
         "sys.exit(1) if not ok else None; "
         "import torch; "
@@ -421,7 +433,6 @@ def _ensure_preferred_python_runtime():
             seen_norm.add(cn)
             all_eval_cands.append((c, cn))
 
-    # Nếu Python hiện tại đã nằm đầu và không có bản nào khác trên máy -> giữ nguyên tức thì
     best_cand = None
     best_score = -1  # 2 = deps + CUDA, 1 = deps only (CPU)
     timed_out_cands = []
@@ -437,8 +448,8 @@ def _ensure_preferred_python_runtime():
         if sc == 2:
             break
 
-    # Máy quá bận: tin bản Python đã lưu thay vì tụt xuống bản chỉ có CPU, và không ghi đè cấu hình.
-    persist_choice = True
+    # Máy quá bận hoặc chưa tìm thấy CUDA ở vòng quét đầu: bảo vệ cấu hình đã lưu, không hạ cấp xuống bản CPU.
+    persist_choice = best_score == 2 or not bool(saved_python_paths)
     if best_score < 2 and timed_out_cands:
         persist_choice = False
         timed_out_by_norm = {norm: (path, norm) for path, norm in timed_out_cands}
@@ -454,16 +465,18 @@ def _ensure_preferred_python_runtime():
         chosen_path, chosen_norm = best_cand
         if persist_choice:
             try:
-                (ROOT_DIR / "config" / "python_path.txt").write_text(
-                    chosen_path, encoding="utf-8"
-                )
+                cfg_py_file = ROOT_DIR / "config" / "python_path.txt"
+                cfg_py_file.parent.mkdir(parents=True, exist_ok=True)
+                cfg_py_file.write_text(chosen_path, encoding="utf-8")
             except Exception:
                 pass
         if chosen_norm == cur_exe:
+            os.environ["DRAMA_CUDA_CHECKED"] = "1"
             return
         try:
             env = os.environ.copy()
             env["DRAMA_PYTHON_SWITCHED"] = "1"
+            env["DRAMA_CUDA_CHECKED"] = "1"
             res = subprocess.run(
                 [chosen_path, str(Path(__file__).resolve()), *sys.argv[1:]], env=env
             )
@@ -472,6 +485,7 @@ def _ensure_preferred_python_runtime():
             raise
         except Exception:
             pass
+    os.environ["DRAMA_CUDA_CHECKED"] = "1"
 
 
 _ensure_preferred_python_runtime()

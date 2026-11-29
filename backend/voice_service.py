@@ -2481,9 +2481,62 @@ def _ensure_omnivoice_package_files(root_dir: Optional[Path] = None) -> Path:
 _apply_omnivoice_torch_compat_patch()
 
 
+def _vs_runtime_log(level: str, msg: str, project_id: str = ""):
+    """Ghi log Voice AI ra cả console và system_runtime.log mà không tạo vòng lặp import lúc boot."""
+    try:
+        from backend.logger_service import log_error, log_info, log_warn
+
+        fn = {"error": log_error, "warn": log_warn}.get(level, log_info)
+        fn(msg, category="VOICE", project_id=project_id)
+        return
+    except Exception:
+        pass
+    print(f"[VoiceStudioService] [{level.upper()}] {msg}")
+
+
+def _detect_nvidia_gpu_via_smi() -> str:
+    """Trả về thông tin GPU NVIDIA qua nvidia-smi nếu có phần cứng NVIDIA trên máy, ngược lại trả chuỗi rỗng."""
+    try:
+        res = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,memory.total",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            creationflags=0x08000000 if os.name == "nt" else 0,
+        )
+        if res.returncode == 0:
+            lines = [ln.strip() for ln in (res.stdout or "").splitlines() if ln.strip()]
+            return " | ".join(lines)
+    except Exception:
+        pass
+    return ""
+
+
+def _ensure_cuda_or_explicit_cpu(torch_mod) -> bool:
+    """Xác nhận chạy CUDA; nếu chỉ có PyTorch CPU khi máy có GPU NVIDIA thì chặn chạy ngầm 10 tiếng."""
+    if torch_mod.cuda.is_available():
+        return True
+    gpu_hw = _detect_nvidia_gpu_via_smi()
+    if gpu_hw and os.environ.get("ALLOW_CPU_VOICE_FALLBACK", "") != "1":
+        err_msg = (
+            f"❌ Phát hiện GPU NVIDIA ({gpu_hw}) nhưng Python đang chạy ({sys.executable}) "
+            f"chỉ có PyTorch CPU (torch={getattr(torch_mod, '__version__', '?')}, CUDA=False). "
+            f"Hệ thống đã CHẶN chạy Voice bằng CPU để tránh render chậm ~10 tiếng/file! "
+            f"Vui lòng chạy lại app bằng Python CUDA (3.11) hoặc chạy Cai_Dat_May_Moi.bat."
+        )
+        _vs_runtime_log("error", err_msg)
+        raise RuntimeError(err_msg)
+    return False
+
+
 class VoiceStudioService:
     _instance = None
     _model = None
+    _last_device: str = "cpu"
     _prompt_cache: Dict[str, Any] = {}
     _daemon_proc: Optional[subprocess.Popen] = None
     _daemon_lock = None
@@ -2556,6 +2609,9 @@ class VoiceStudioService:
             sys.path.insert(0, str(self.voicestudio_dir))
 
         self.engine = None
+        self.model = None
+        self.device = VoiceStudioService._last_device or "cpu"
+        VoiceStudioService._instance = self
 
     def is_voicestudio_server_alive(self, port: int = 3900) -> bool:
         import socket
@@ -2723,13 +2779,20 @@ class VoiceStudioService:
                 pass
 
         with VoiceStudioService._engine_lock:
+            VoiceStudioService._instance = self
+            os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:128")
             if self.engine is not None and getattr(self, "model", None) is not None:
+                import torch
+
+                _ensure_cuda_or_explicit_cpu(torch)
                 return
             if VoiceStudioService._model is not None:
                 import torch
 
+                cuda_ok = _ensure_cuda_or_explicit_cpu(torch)
                 self.model = VoiceStudioService._model
-                self.device = "cuda" if torch.cuda.is_available() else "cpu"
+                self.device = "cuda" if cuda_ok else "cpu"
+                VoiceStudioService._last_device = self.device
                 self.engine = True
                 return
 
@@ -2850,14 +2913,20 @@ class VoiceStudioService:
                 _apply_omnivoice_torch_compat_patch()
                 from omnivoice.models.omnivoice import OmniVoice
 
-            if torch.cuda.is_available():
+            cuda_ready = _ensure_cuda_or_explicit_cpu(torch)
+            if not cuda_ready:
+                _vs_runtime_log(
+                    "warn",
+                    f"⚠️ Voice AI đang dùng CPU (torch={getattr(torch, '__version__', '?')}, py={sys.executable}) -> tốc độ chậm hơn GPU CUDA rất nhiều!",
+                )
+            else:
                 # Tắt dò thuật toán cuDNN: câu voice nào cũng dài khác nhau nên chế độ dò
                 # chạy lại liên tục, đo trên GTX 1060 làm chậm 1,3-2,5 lần (2,42x -> 0,94-1,89x).
                 torch.backends.cudnn.benchmark = False
                 torch.backends.cuda.matmul.allow_tf32 = True
                 torch.backends.cudnn.allow_tf32 = True
 
-            device = "cuda" if torch.cuda.is_available() else "cpu"
+            device = "cuda" if cuda_ready else "cpu"
             dtype = torch.float16 if device == "cuda" else torch.float32
 
             if VoiceStudioService._model is None:
@@ -2871,10 +2940,25 @@ class VoiceStudioService:
 
             self.model = VoiceStudioService._model
             self.device = device
+            VoiceStudioService._last_device = device
             self.engine = True
-            print(
-                f"[VoiceStudioService] Nạp model thành công vào {device.upper()} (Turbo Batch Mode)!"
-            )
+            if device == "cuda":
+                try:
+                    gpu_name = torch.cuda.get_device_name(0)
+                    free_b, tot_b = torch.cuda.mem_get_info(0)
+                    _vs_runtime_log(
+                        "info",
+                        f"🚀 Nạp Voice AI OmniVoice lên GPU CUDA [{gpu_name}] | VRAM trống: {free_b / (1024**2):.0f}/{tot_b / (1024**2):.0f} MB | torch={torch.__version__}",
+                    )
+                except Exception:
+                    _vs_runtime_log(
+                        "info",
+                        f"🚀 Nạp Voice AI OmniVoice lên GPU CUDA (torch={torch.__version__})",
+                    )
+            else:
+                print(
+                    f"[VoiceStudioService] Nạp model thành công vào {device.upper()} (Turbo Batch Mode)!"
+                )
 
     def _get_voice_clone_prompt(self, ref_audio: str, ref_text: str):
         cache_key = f"{os.path.abspath(ref_audio)}::{ref_text}"
@@ -2992,9 +3076,15 @@ class VoiceStudioService:
         ref_voice: Optional[str] = None,
         progress_callback: Optional[Callable[[float, str], None]] = None,
     ) -> Dict[str, Any]:
-        """Tạo trọn bộ Voice và Subtitles từ văn bản kịch bản (Turbo GPU Batch + Multi-Sentence Grouping)."""
+        """Tạo trọn bộ Voice và Subtitles từ văn bản kịch bản (Turbo GPU Batch + Multi-Sentence Grouping + VRAM Guard)."""
+        import gc
+        import time
         import torch
         import torchaudio
+
+        voice_t0 = time.perf_counter()
+        min_free_vram_mb = [float("inf")]
+        last_rtf_val = [0.0]
 
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -3085,19 +3175,68 @@ class VoiceStudioService:
                 strict_map = {}
 
         cached_durations: Dict[int, float] = {}
+        throttled_state = {"active": False}
+
+        def _get_cuda_vram_stats() -> Tuple[float, float, float]:
+            """Trả về (driver_free_mb, effective_free_mb, total_mb) để tránh ép batch gây tràn Shared GPU Memory."""
+            if self.device != "cuda" or not torch.cuda.is_available():
+                return (0.0, 0.0, 0.0)
+            try:
+                free_b, tot_b = torch.cuda.mem_get_info(0)
+                drv_free_mb = free_b / (1024**2)
+                tot_mb = tot_b / (1024**2)
+                inactive_cache_mb = max(
+                    0.0,
+                    (torch.cuda.memory_reserved(0) - torch.cuda.memory_allocated(0))
+                    / (1024**2),
+                )
+                eff_free_mb = drv_free_mb + inactive_cache_mb
+                if 0.0 < drv_free_mb < min_free_vram_mb[0]:
+                    min_free_vram_mb[0] = drv_free_mb
+                return (drv_free_mb, eff_free_mb, tot_mb)
+            except Exception:
+                return (0.0, 0.0, 0.0)
+
+        def _get_adaptive_group_params() -> Tuple[int, int, int]:
+            """Giới hạn độ dài cụm theo VRAM: GTX 1060/2060 6GB dùng CAP-170-G2 (min_free ~465MB thay vì 0MB)."""
+            drv_free, eff_free, tot_mb = _get_cuda_vram_stats()
+            if self.device == "cuda" and 0.0 < tot_mb <= 7800.0:
+                if (0.0 < eff_free < 2450.0) or (0.0 < drv_free < 550.0):
+                    return (110, 145, 2)
+                return (135, 175, 2)
+            return (210, 260, 3)
 
         def _get_safe_cuda_batch_size() -> int:
             if self.device != "cuda" or not torch.cuda.is_available():
                 return 1
-            try:
-                vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
-                if vram_gb >= 11.0:
-                    return 6
-                if vram_gb >= 5.5:
-                    return 3
+            if throttled_state["active"]:
+                return 1
+            drv_free, eff_free, tot_mb = _get_cuda_vram_stats()
+            if tot_mb <= 0.0:
                 return 2
-            except Exception:
-                return 3
+            vram_gb = tot_mb / 1024.0
+            if vram_gb >= 11.0:
+                bs = 6
+                if 0.0 < eff_free < 2200.0:
+                    return 1
+                if 0.0 < eff_free < 3200.0:
+                    return 2
+                if 0.0 < eff_free < 4500.0:
+                    return 3
+                return bs
+            if vram_gb >= 7.5:
+                bs = 3
+                if 0.0 < eff_free < 2000.0:
+                    return 1
+                if 0.0 < eff_free < 2800.0:
+                    return 2
+                return bs
+            if vram_gb >= 5.5:
+                # GPU 6GB (GTX 1060 / RTX 2060): bs=2 với CAP-170-G2 giữ ~465MB trống (bs=3 tràn Shared Memory!)
+                if (0.0 < eff_free < 2400.0) or (0.0 < drv_free < 320.0):
+                    return 1
+                return 2
+            return 1
 
         def _synthesize_sentence_indices_1to1(
             indices_to_run: List[int],
@@ -3107,66 +3246,145 @@ class VoiceStudioService:
         ):
             if not indices_to_run:
                 return
-            batch_sz = _get_safe_cuda_batch_size()
-            win_sz = batch_sz * 6
+            init_bs = _get_safe_cuda_batch_size()
+            win_sz = max(6, init_bs * 6)
             done_in_pass = 0
             total_in_pass = len(indices_to_run)
+            dev_badge = "CUDA" if self.device == "cuda" else "CPU ⚠️"
 
-            def _save_single_sentence_wav(s_idx: int, wav_cpu):
+            def _save_single_sentence_wav(s_idx: int, wav_cpu) -> float:
                 if wav_cpu.dim() == 1:
                     wav_cpu = wav_cpu.unsqueeze(0)
                 fname = f"sentence_{s_idx + 1:04d}.wav"
                 part_wav = sentences_dir / fname
                 _save_tensor_to_wav_safe(part_wav, wav_cpu, sample_rate)
-                cached_durations[s_idx] = float(wav_cpu.shape[-1]) / float(sample_rate)
+                dur_sec = float(wav_cpu.shape[-1]) / float(sample_rate)
+                cached_durations[s_idx] = dur_sec
                 strict_map[fname] = True
+                return dur_sec
+
+            def _reclaim_vram_if_driver_tight() -> int:
+                """Thu hồi cache PyTorch trước batch nếu driver free tụt sát ngưỡng WDDM Shared Memory."""
+                if self.device == "cuda" and torch.cuda.is_available():
+                    drv_free, _, tot_mb = _get_cuda_vram_stats()
+                    if 0.0 < tot_mb <= 7800.0 and 0.0 < drv_free < 350.0:
+                        torch.cuda.empty_cache()
+                return _get_safe_cuda_batch_size()
+
+            def _generate_batch_with_oom_fallback(b_texts: List[str]):
+                try:
+                    return self.model.generate(
+                        text=b_texts,
+                        language=lang_code,
+                        voice_clone_prompt=clone_prompt,
+                        num_step=step_count,
+                    )
+                except RuntimeError as e:
+                    if "out of memory" in str(e).lower() and torch.cuda.is_available():
+                        throttled_state["active"] = True
+                        gc.collect()
+                        torch.cuda.empty_cache()
+                        _vs_runtime_log(
+                            "warn",
+                            f"⚠️ Phát hiện tiệm cận OOM VRAM ở batch {len(b_texts)} -> Tự động chuyển batch=1 & dọn cache!",
+                        )
+                        audios_seq = []
+                        for bt in b_texts:
+                            a = self.model.generate(
+                                text=bt,
+                                language=lang_code,
+                                voice_clone_prompt=clone_prompt,
+                                num_step=step_count,
+                            )
+                            audios_seq.append(a[0])
+                        return audios_seq
+                    raise
+
+            def _after_window_telemetry(
+                win_idx: int,
+                total_wins: int,
+                win_t0: float,
+                win_audio_sec: float,
+            ):
+                win_elapsed = max(0.01, time.perf_counter() - win_t0)
+                win_rtf = (win_audio_sec / win_elapsed) if win_audio_sec > 0 else 0.0
+                if win_rtf > 0:
+                    last_rtf_val[0] = win_rtf
+                drv_free, _, tot_mb = _get_cuda_vram_stats()
+                min_seen = (
+                    f"{min_free_vram_mb[0]:.0f}"
+                    if min_free_vram_mb[0] < float("inf")
+                    else "N/A"
+                )
+                if (
+                    self.device == "cuda"
+                    and win_elapsed >= 10.0
+                    and win_audio_sec > 0.0
+                    and win_rtf < 0.85
+                ):
+                    throttled_state["active"] = True
+                    gc.collect()
+                    torch.cuda.empty_cache()
+                    _vs_runtime_log(
+                        "warn",
+                        f"⚠️ Tốc độ Voice GPU tụt bất thường (RTF={win_rtf:.2f}x < 0.85x, VRAM trống={drv_free:.0f}/{tot_mb:.0f} MB) -> Hạ batch=1 & dọn VRAM cache chống tràn Shared GPU Memory!",
+                    )
+                elif win_idx == 1 or win_idx % 4 == 0 or win_idx == total_wins:
+                    _vs_runtime_log(
+                        "info",
+                        f"[{tag_prefix} • {dev_badge}] Chặng {win_idx}/{total_wins} | Xong {min(total_in_pass, done_in_pass)}/{total_in_pass} câu | RTF={win_rtf:.2f}x | VRAM trống={drv_free:.0f}/{tot_mb:.0f} MB (min={min_seen} MB)",
+                    )
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+
+            def _format_speed_tag() -> str:
+                if last_rtf_val[0] > 0:
+                    return f"[{dev_badge} {last_rtf_val[0]:.2f}x]"
+                return f"[{dev_badge}]"
 
             if enable_group_chunking:
-                groups = _build_grouped_sentence_batches(sentences, indices_to_run)
-                for w_start in range(0, len(groups), win_sz):
+                g_target, g_max, g_size = _get_adaptive_group_params()
+                groups = _build_grouped_sentence_batches(
+                    sentences,
+                    indices_to_run,
+                    target_chars=g_target,
+                    max_chars=g_max,
+                    max_group_size=g_size,
+                )
+                win_slices = [
+                    groups[w_start : w_start + win_sz]
+                    for w_start in range(0, len(groups), win_sz)
+                ]
+                total_wins = len(win_slices)
+                for w_idx, raw_win_groups in enumerate(win_slices, start=1):
+                    win_t0 = time.perf_counter()
+                    win_audio_sec = 0.0
                     win_groups = sorted(
-                        groups[w_start : w_start + win_sz],
+                        raw_win_groups,
                         key=lambda grp: sum(len(sentences[i]) for i in grp),
                     )
                     win_fallback_indices: List[int] = []
-                    for b_start in range(0, len(win_groups), batch_sz):
-                        b_groups = win_groups[b_start : b_start + batch_sz]
+                    g_cursor = 0
+                    while g_cursor < len(win_groups):
+                        cur_bs = _reclaim_vram_if_driver_tight()
+                        b_groups = win_groups[g_cursor : g_cursor + cur_bs]
+                        g_cursor += len(b_groups)
                         b_texts = [" ".join(sentences[i] for i in grp) for grp in b_groups]
                         if progress_callback:
                             overall_done = len(cached_durations)
                             pct = round((overall_done / max(1, total_sentences)) * 90.0, 1)
                             progress_callback(
                                 pct,
-                                f"{tag_prefix} đang tạo cụm ({min(total_in_pass, done_in_pass + 1)}/{total_in_pass}): {b_texts[0][:22]}...",
+                                f"{tag_prefix} {_format_speed_tag()} cụm ({min(total_in_pass, done_in_pass + 1)}/{total_in_pass}): {b_texts[0][:22]}...",
                             )
-                        try:
-                            audios = self.model.generate(
-                                text=b_texts,
-                                language=lang_code,
-                                voice_clone_prompt=clone_prompt,
-                                num_step=step_count,
-                            )
-                        except RuntimeError as e:
-                            if "out of memory" in str(e).lower() and torch.cuda.is_available():
-                                torch.cuda.empty_cache()
-                                audios = []
-                                for bt in b_texts:
-                                    a = self.model.generate(
-                                        text=bt,
-                                        language=lang_code,
-                                        voice_clone_prompt=clone_prompt,
-                                        num_step=step_count,
-                                    )
-                                    audios.append(a[0])
-                            else:
-                                raise
+                        audios = _generate_batch_with_oom_fallback(b_texts)
 
                         for grp, wav_out in zip(b_groups, audios):
                             wav_cpu = wav_out.detach().cpu()
                             if wav_cpu.dim() == 1:
                                 wav_cpu = wav_cpu.unsqueeze(0)
                             if len(grp) == 1:
-                                _save_single_sentence_wav(grp[0], wav_cpu)
+                                win_audio_sec += _save_single_sentence_wav(grp[0], wav_cpu)
                                 done_in_pass += 1
                                 continue
                             try:
@@ -3178,7 +3396,9 @@ class VoiceStudioService:
                                     win_fallback_indices.extend(grp)
                                 else:
                                     for s_idx, piece_wav in zip(grp, pieces):
-                                        _save_single_sentence_wav(s_idx, piece_wav)
+                                        win_audio_sec += _save_single_sentence_wav(
+                                            s_idx, piece_wav
+                                        )
                                         done_in_pass += 1
                             except Exception:
                                 win_fallback_indices.extend(grp)
@@ -3199,19 +3419,27 @@ class VoiceStudioService:
                         )
                     except Exception:
                         pass
-                    if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
+                    _after_window_telemetry(w_idx, total_wins, win_t0, win_audio_sec)
                 return
 
-            for w_start in range(0, total_in_pass, win_sz):
-                win_indices = indices_to_run[w_start : w_start + win_sz]
+            win_slices_1to1 = [
+                indices_to_run[w_start : w_start + win_sz]
+                for w_start in range(0, total_in_pass, win_sz)
+            ]
+            total_wins = len(win_slices_1to1)
+            for w_idx, win_indices in enumerate(win_slices_1to1, start=1):
+                win_t0 = time.perf_counter()
+                win_audio_sec = 0.0
                 # Sắp xếp cục bộ theo độ dài câu để tối ưu tốc độ GPU Batch mà vẫn giữ 1 câu = 1 phần tử độc lập
                 win_sorted = sorted(
                     win_indices, key=lambda idx_val: len(sentences[idx_val])
                 )
 
-                for b_start in range(0, len(win_sorted), batch_sz):
-                    b_indices = win_sorted[b_start : b_start + batch_sz]
+                b_cursor = 0
+                while b_cursor < len(win_sorted):
+                    cur_bs = _reclaim_vram_if_driver_tight()
+                    b_indices = win_sorted[b_cursor : b_cursor + cur_bs]
+                    b_cursor += len(b_indices)
                     b_texts = [sentences[i] for i in b_indices]
                     first_txt = b_texts[0]
 
@@ -3220,37 +3448,14 @@ class VoiceStudioService:
                         pct = round((overall_done / max(1, total_sentences)) * 90.0, 1)
                         progress_callback(
                             pct,
-                            f"{tag_prefix} đang tạo câu ({done_in_pass + 1}..{min(total_in_pass, done_in_pass + len(b_indices))}/{total_in_pass}): {first_txt[:18]}...",
+                            f"{tag_prefix} {_format_speed_tag()} câu ({done_in_pass + 1}..{min(total_in_pass, done_in_pass + len(b_indices))}/{total_in_pass}): {first_txt[:18]}...",
                         )
 
-                    try:
-                        audios = self.model.generate(
-                            text=b_texts,
-                            language=lang_code,
-                            voice_clone_prompt=clone_prompt,
-                            num_step=step_count,
-                        )
-                    except RuntimeError as e:
-                        if (
-                            "out of memory" in str(e).lower()
-                            and torch.cuda.is_available()
-                        ):
-                            torch.cuda.empty_cache()
-                            audios = []
-                            for bt in b_texts:
-                                a = self.model.generate(
-                                    text=bt,
-                                    language=lang_code,
-                                    voice_clone_prompt=clone_prompt,
-                                    num_step=step_count,
-                                )
-                                audios.append(a[0])
-                        else:
-                            raise
+                    audios = _generate_batch_with_oom_fallback(b_texts)
 
                     for s_idx, wav_out in zip(b_indices, audios):
                         wav_cpu = wav_out.detach().cpu()
-                        _save_single_sentence_wav(s_idx, wav_cpu)
+                        win_audio_sec += _save_single_sentence_wav(s_idx, wav_cpu)
                         done_in_pass += 1
 
                 try:
@@ -3260,8 +3465,7 @@ class VoiceStudioService:
                     )
                 except Exception:
                     pass
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
+                _after_window_telemetry(w_idx, total_wins, win_t0, win_audio_sec)
 
         # Kiểm tra câu nào chưa có file WAV trên ổ cứng
         missing_indices: List[int] = []
@@ -3273,14 +3477,18 @@ class VoiceStudioService:
                 missing_indices.append(idx)
 
         if missing_indices:
-            print(
-                f"[VoiceStudioService] ⚡ Chế độ Khớp Tuyệt Đối (Gộp cụm câu ngắn + tách 1-to-1): "
-                f"Đã có {len(cached_durations)}/{total_sentences} câu, đang tạo {len(missing_indices)} câu mới..."
+            g_tgt_log, g_max_log, g_sz_log = _get_adaptive_group_params()
+            bs_log = _get_safe_cuda_batch_size()
+            drv_f_log, _, tot_m_log = _get_cuda_vram_stats()
+            mode_tag_ui = "⚡ GPU Batch" if self.device == "cuda" else "🐢 CPU Batch ⚠️"
+            _vs_runtime_log(
+                "info",
+                f"🎙️ Bắt đầu tạo Voice [{self.device.upper()}] | {len(missing_indices)}/{total_sentences} câu mới | Group=({g_tgt_log}/{g_max_log} chars, max={g_sz_log}) | Batch={bs_log} | VRAM trống={drv_f_log:.0f}/{tot_m_log:.0f} MB",
             )
             _synthesize_sentence_indices_1to1(
                 missing_indices,
                 step_count=12,
-                tag_prefix="⚡ GPU Batch",
+                tag_prefix=mode_tag_ui,
                 enable_group_chunking=True,
             )
 
@@ -3460,10 +3668,22 @@ class VoiceStudioService:
                     s = int(t_p % 60)
                     f.write(f"{h:02d}:{m:02d}:{s:02d} - Parte {p_i + 1}\n")
 
+        voice_elapsed = max(0.01, time.perf_counter() - voice_t0)
+        avg_rtf = current_time / voice_elapsed
+        min_vram_str = (
+            f"{min_free_vram_mb[0]:.0f} MB"
+            if min_free_vram_mb[0] < float("inf")
+            else "N/A"
+        )
+        _vs_runtime_log(
+            "info",
+            f"✅ Hoàn tất Voice [{self.device.upper()}] | {total_sentences} câu | Thời lượng audio={current_time / 60:.2f} phút | Thời gian chạy={voice_elapsed:.1f}s | RTF={avg_rtf:.2f}x | VRAM min_free={min_vram_str}",
+        )
+
         if progress_callback:
             progress_callback(
                 100.0,
-                f"Tạo Voice và Subtitle Karaoke hoàn tất ({current_time / 60:.2f} phút)!",
+                f"Tạo Voice [{self.device.upper()} • {avg_rtf:.2f}x] hoàn tất ({current_time / 60:.2f} phút)!",
             )
 
         return {
@@ -3474,6 +3694,8 @@ class VoiceStudioService:
             "total_duration": current_time,
             "sentence_count": total_sentences,
             "timeline": timeline,
+            "device": self.device,
+            "rtf": round(avg_rtf, 2),
         }
 
 

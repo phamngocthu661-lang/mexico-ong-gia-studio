@@ -2034,7 +2034,10 @@ def _hot_reload_backend_modules(adas_engine: Any = None, pipeline: Any = None):
                 new_vs_cls = getattr(vs_mod, "VoiceStudioService", None)
                 if new_vs_cls is not None:
                     for attr_name, attr_val in vars(new_vs_cls).items():
-                        if not attr_name.startswith("__") and callable(attr_val):
+                        if not attr_name.startswith("__") and (
+                            callable(attr_val)
+                            or isinstance(attr_val, (classmethod, staticmethod))
+                        ):
                             setattr(
                                 pipeline.voice_service.__class__, attr_name, attr_val
                             )
@@ -2052,7 +2055,10 @@ def _hot_reload_backend_modules(adas_engine: Any = None, pipeline: Any = None):
             )
             if new_s_cls is not None:
                 for attr_name, attr_val in vars(new_s_cls).items():
-                    if callable(attr_val) and not attr_name.startswith("__"):
+                    if not attr_name.startswith("__") and (
+                        callable(attr_val)
+                        or isinstance(attr_val, (classmethod, staticmethod))
+                    ):
                         setattr(pipeline.stock_manager.__class__, attr_name, attr_val)
     except Exception as e:
         log_warn("UPDATER", f"Lưu ý khi cập nhật nóng StockManager: {e}")
@@ -2274,11 +2280,22 @@ for _ in range(25):
 
 time.sleep(0.8)
 
-# 5. Khởi động lại ứng dụng hoàn toàn mới từ main.py
+# 5. Khởi động lại ứng dụng hoàn toàn mới từ main.py (luôn cho phép main.py tự chọn Python CUDA)
 env = os.environ.copy()
-env["DRAMA_PYTHON_SWITCHED"] = "1"
+env.pop("DRAMA_PYTHON_SWITCHED", None)
+env.pop("DRAMA_CUDA_CHECKED", None)
 main_py = os.path.join(root_dir, "main.py")
-wlog(f"Đang khởi chạy lại main.py bằng {sys.executable}...")
+py_runner = sys.executable
+try:
+    cfg_py = os.path.join(root_dir, "config", "python_path.txt")
+    if os.path.isfile(cfg_py):
+        with open(cfg_py, "r", encoding="utf-8") as cf:
+            saved_py = cf.read().strip().strip('"')
+        if saved_py and os.path.isfile(saved_py):
+            py_runner = saved_py
+except Exception:
+    pass
+wlog(f"Đang khởi chạy lại main.py bằng {py_runner}...")
 
 spawned_procs = []
 marker_file = os.path.join(logs_dir, "_ota_pending_rollback.json")
@@ -2324,7 +2341,7 @@ def restore_from_backup():
 def spawn_main():
     try:
         proc = subprocess.Popen(
-            [sys.executable, main_py],
+            [py_runner, main_py],
             cwd=root_dir,
             env=env,
             creationflags=0x08000000 | 0x00000200,
