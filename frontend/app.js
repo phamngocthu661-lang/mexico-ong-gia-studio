@@ -7084,12 +7084,150 @@ document.addEventListener("DOMContentLoaded", () => {
     window.switchPreviewChannelKey(initPreviewKey);
   }
 
+  function setupCudaRepairBanner() {
+    const bannerEl = document.getElementById("cuda-repair-banner");
+    const msgEl = document.getElementById("cuda-repair-banner-msg");
+    const btnApply = document.getElementById("btn-cuda-repair-apply");
+    const btnDismiss = document.getElementById("btn-cuda-repair-dismiss");
+    const gpuNameEl = document.getElementById("gpu-name");
+
+    if (!bannerEl) return;
+    let dismissed = sessionStorage.getItem("dismissed_cuda_repair_banner") === "1";
+
+    const showCudaOverlay = (titleText, subText) => {
+      let ov = document.getElementById("cuda-repair-overlay");
+      if (!ov) {
+        ov = document.createElement("div");
+        ov.id = "cuda-repair-overlay";
+        ov.style.cssText = "position:fixed;inset:0;z-index:999999;background:rgba(8,12,16,0.94);backdrop-filter:blur(8px);display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;text-align:center;color:#fef3c7;font-family:Inter,sans-serif;";
+        ov.innerHTML = `
+          <div style="max-width:560px;background:#1a140d;border:2px solid #fbbf24;border-radius:16px;padding:28px 32px;box-shadow:0 0 40px rgba(251,191,36,0.28);">
+            <div style="font-size:38px;margin-bottom:12px;">⚡</div>
+            <div id="cuda-ov-title" style="font-size:18px;font-weight:800;color:#fbbf24;margin-bottom:10px;line-height:1.4;"></div>
+            <div id="cuda-ov-sub" style="font-size:13px;color:#fde68a;line-height:1.6;"></div>
+          </div>
+        `;
+        document.body.appendChild(ov);
+      }
+      const tEl = document.getElementById("cuda-ov-title");
+      const sEl = document.getElementById("cuda-ov-sub");
+      if (tEl) tEl.innerText = titleText;
+      if (sEl) sEl.innerText = subText;
+    };
+
+    const removeCudaOverlay = () => {
+      const ov = document.getElementById("cuda-repair-overlay");
+      if (ov) ov.remove();
+    };
+
+    const refreshCudaStatus = async () => {
+      try {
+        const res = await fetch("/api/system/cuda-status");
+        if (!res.ok) return;
+        const info = await res.json();
+        if (info && info.needs_cuda_repair) {
+          if (msgEl) {
+            msgEl.innerText = `Máy có card [${info.gpu_name || "NVIDIA GPU"}] nhưng Python đang cài PyTorch CPU (torch=${info.torch_version || "?"}) nên Voice chậm! Bấm nút bên phải để tự cài bản GPU CUDA.`;
+          }
+          if (gpuNameEl) {
+            gpuNameEl.innerText = `${info.gpu_name || "NVIDIA"} (CPU Mode ⚠️)`;
+            gpuNameEl.classList.remove("text-primary");
+            gpuNameEl.classList.add("text-amber-400");
+          }
+          if (!dismissed) {
+            bannerEl.classList.remove("hidden");
+            bannerEl.classList.add("flex");
+          }
+        } else {
+          bannerEl.classList.add("hidden");
+          bannerEl.classList.remove("flex");
+        }
+      } catch (e) {}
+    };
+
+    if (btnDismiss) {
+      btnDismiss.addEventListener("click", () => {
+        dismissed = true;
+        sessionStorage.setItem("dismissed_cuda_repair_banner", "1");
+        bannerEl.classList.add("hidden");
+        bannerEl.classList.remove("flex");
+      });
+    }
+
+    if (btnApply) {
+      btnApply.addEventListener("click", async () => {
+        if (!confirm("⚡ Hệ thống sẽ tải PyTorch GPU CUDA (~2.4 GB, chỉ cần 1 lần), tự cài đè lên Python hiện tại và khởi động lại ứng dụng để chạy Voice hết công suất GPU.\n\nBạn có muốn bắt đầu ngay không?")) {
+          return;
+        }
+        btnApply.disabled = true;
+        showCudaOverlay(
+          "Đang nâng cấp PyTorch CPU -> GPU CUDA...",
+          "Đang kết nối tải bộ tăng tốc CUDA từ PyTorch (~2.4 GB). Vui lòng giữ nguyên cửa sổ cho tới khi hoàn tất và tự khởi động lại..."
+        );
+        try {
+          await fetch("/api/system/repair-cuda", { method: "POST" });
+          let waitRestartMode = false;
+          let waitCount = 0;
+          const timer = setInterval(async () => {
+            waitCount += 1;
+            try {
+              const stRes = await fetch("/api/system/cuda-status?_t=" + Date.now(), { cache: "no-store" });
+              if (!stRes.ok) {
+                waitRestartMode = true;
+                return;
+              }
+              const stData = await stRes.json();
+              const r = (stData && stData.repair_state) || {};
+              if (waitRestartMode && !r.running) {
+                clearInterval(timer);
+                window.location.replace("/?v=" + Date.now());
+                return;
+              }
+              if (r.restarting) {
+                waitRestartMode = true;
+                window.__isRestartingForUpdate = true;
+                showCudaOverlay(
+                  "✅ Đã kích hoạt PyTorch GPU CUDA! Đang khởi động lại...",
+                  r.message || "Ứng dụng đang mở lại để chạy bằng GPU CUDA."
+                );
+              } else if (r.status === "error") {
+                clearInterval(timer);
+                removeCudaOverlay();
+                btnApply.disabled = false;
+                alert(r.message || "Cài PyTorch CUDA thất bại.");
+              } else if (r.running) {
+                showCudaOverlay(
+                  `⚡ Đang cài PyTorch GPU CUDA (${r.progress || 0}%)...`,
+                  r.message || "Đang tải từ PyTorch CUDA repository..."
+                );
+              }
+            } catch (e) {
+              waitRestartMode = true;
+            }
+            if (waitCount > 900) {
+              clearInterval(timer);
+              removeCudaOverlay();
+              btnApply.disabled = false;
+            }
+          }, 1500);
+        } catch (err) {
+          removeCudaOverlay();
+          btnApply.disabled = false;
+          alert("❌ Không gọi được API sửa GPU CUDA: " + err.message);
+        }
+      });
+    }
+
+    refreshCudaStatus();
+  }
+
   // Init App (sau khi toàn bộ biến trạng thái & hàm đã được khởi tạo đầy đủ, chống lỗi TDZ 100%)
   initApp();
   safeSetup(setupSystemLogsAndDiagnostics, "SystemLogsAndDiagnostics");
   safeSetup(setupVoiceSelectorAndTuning, "VoiceSelectorAndTuning");
   safeSetup(setupWindowCloseAutoShutdown, "WindowCloseAutoShutdown");
   safeSetup(setupGithubOtaAutoUpdater, "GithubOtaAutoUpdater");
+  safeSetup(setupCudaRepairBanner, "CudaRepairBanner");
   safeSetup(setupPerformanceModeSelector, "PerformanceModeSelector");
   safeSetup(setupSkill04InteractivePreview, "Skill04InteractivePreview");
 });

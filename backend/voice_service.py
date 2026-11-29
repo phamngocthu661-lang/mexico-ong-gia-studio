@@ -2516,20 +2516,223 @@ def _detect_nvidia_gpu_via_smi() -> str:
     return ""
 
 
-def _ensure_cuda_or_explicit_cpu(torch_mod) -> bool:
-    """Xác nhận chạy CUDA; nếu chỉ có PyTorch CPU khi máy có GPU NVIDIA thì chặn chạy ngầm 10 tiếng."""
-    if torch_mod.cuda.is_available():
-        return True
+_CUDA_DIAG_CACHE: Dict[str, Any] = {}
+_CUDA_DIAG_TS: float = 0.0
+
+
+def get_cuda_runtime_diagnostic(force_refresh: bool = False) -> Dict[str, Any]:
+    """Chẩn đoán nhanh tình trạng GPU NVIDIA và PyTorch CUDA (dùng cache 10s, không gây đơ UI)."""
+    global _CUDA_DIAG_CACHE, _CUDA_DIAG_TS
+    import time as _t
+
+    now = _t.time()
+    if not force_refresh and _CUDA_DIAG_CACHE and (now - _CUDA_DIAG_TS) < 10.0:
+        return dict(_CUDA_DIAG_CACHE)
+
     gpu_hw = _detect_nvidia_gpu_via_smi()
-    if gpu_hw and os.environ.get("ALLOW_CPU_VOICE_FALLBACK", "") != "1":
+    cuda_ok = False
+    torch_ver = "?"
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        try:
+            cuda_ok = bool(torch_mod.cuda.is_available())
+            torch_ver = str(getattr(torch_mod, "__version__", "?"))
+        except Exception:
+            pass
+    else:
+        try:
+            chk = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    "import torch; print(str(getattr(torch,'__version__','?')) + '|' + ('1' if torch.cuda.is_available() else '0'))",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                creationflags=0x08000000 if os.name == "nt" else 0,
+            )
+            if chk.returncode == 0 and "|" in (chk.stdout or ""):
+                v_part, c_part = (chk.stdout or "").strip().splitlines()[-1].split("|", 1)
+                torch_ver = v_part.strip()
+                cuda_ok = c_part.strip() == "1"
+        except Exception:
+            pass
+
+    diag = {
+        "has_nvidia_gpu": bool(gpu_hw),
+        "gpu_name": gpu_hw,
+        "cuda_available": bool(cuda_ok),
+        "torch_version": torch_ver,
+        "python_exe": sys.executable,
+        "needs_cuda_repair": bool(gpu_hw) and (not bool(cuda_ok)),
+    }
+    VoiceStudioService._cuda_diagnostic = dict(diag)
+    _CUDA_DIAG_CACHE = dict(diag)
+    _CUDA_DIAG_TS = now
+    return diag
+
+
+def install_pytorch_cuda_for_python(
+    py_exe: Optional[str] = None,
+    progress_cb: Optional[Callable[[str, int], None]] = None,
+) -> Dict[str, Any]:
+    """Tải và cài đè PyTorch + TorchAudio + TorchVision bản GPU CUDA (12.1 -> dự phòng 12.4) cho Python chỉ định."""
+    target_py = py_exe or sys.executable
+    plans = [
+        (
+            "CUDA 12.1 (torch==2.5.1)",
+            [
+                target_py,
+                "-m",
+                "pip",
+                "install",
+                "--upgrade",
+                "--force-reinstall",
+                "--no-cache-dir",
+                "--prefer-binary",
+                "torch==2.5.1",
+                "torchaudio==2.5.1",
+                "torchvision==0.20.1",
+                "--index-url",
+                "https://download.pytorch.org/whl/cu121",
+            ],
+        ),
+        (
+            "CUDA 12.4 (torch>=2.5,<2.7)",
+            [
+                target_py,
+                "-m",
+                "pip",
+                "install",
+                "--upgrade",
+                "--force-reinstall",
+                "--no-cache-dir",
+                "--prefer-binary",
+                "torch>=2.5.0,<2.7.0",
+                "torchaudio>=2.5.0,<2.7.0",
+                "torchvision",
+                "--index-url",
+                "https://download.pytorch.org/whl/cu124",
+            ],
+        ),
+    ]
+
+    last_err = ""
+    for idx_plan, (label, cmd) in enumerate(plans):
+        if progress_cb:
+            progress_cb(f"Đang tải và cài đặt PyTorch {label} (~2.4 GB)...", 15 + idx_plan * 30)
+        _vs_runtime_log("info", f"🔧 Bắt đầu nâng cấp PyTorch {label} cho {target_py}...")
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=0x08000000 if os.name == "nt" else 0,
+            )
+            tail_lines: List[str] = []
+            if proc.stdout is not None:
+                for raw_ln in proc.stdout:
+                    ln = raw_ln.strip()
+                    if not ln:
+                        continue
+                    tail_lines.append(ln)
+                    if len(tail_lines) > 25:
+                        tail_lines.pop(0)
+                    if progress_cb and (
+                        "Downloading" in ln
+                        or "Installing" in ln
+                        or "Successfully" in ln
+                    ):
+                        progress_cb(ln[:110], 35 + idx_plan * 30)
+            rc = proc.wait(timeout=1200)
+            if rc == 0:
+                chk = subprocess.run(
+                    [
+                        target_py,
+                        "-c",
+                        "import torch; print(torch.__version__); raise SystemExit(0 if torch.cuda.is_available() else 1)",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    creationflags=0x08000000 if os.name == "nt" else 0,
+                )
+                if chk.returncode == 0:
+                    ver_ok = (chk.stdout or "").strip().splitlines()[-1]
+                    _vs_runtime_log(
+                        "info",
+                        f"✅ Nâng cấp PyTorch GPU CUDA thành công ({ver_ok}) cho {target_py}!",
+                    )
+                    global _CUDA_DIAG_TS
+                    _CUDA_DIAG_TS = 0.0
+                    return {
+                        "success": True,
+                        "torch_version": ver_ok,
+                        "plan": label,
+                        "python_exe": target_py,
+                    }
+                last_err = f"Cài xong {label} nhưng torch.cuda.is_available() vẫn False (cần kiểm tra Driver NVIDIA mới hơn)."
+            else:
+                last_err = " | ".join(tail_lines[-4:]) or f"pip exited {rc}"
+        except Exception as e:
+            last_err = str(e)
+
+    _vs_runtime_log("error", f"❌ Chưa cài được PyTorch GPU CUDA cho {target_py}: {last_err}")
+    return {"success": False, "error": last_err, "python_exe": target_py}
+
+
+def _ensure_cuda_or_explicit_cpu(
+    torch_mod,
+    strict: Optional[bool] = None,
+) -> bool:
+    """Kiểm tra PyTorch CUDA; mặc định KHÔNG làm sập hàng loạt video nếu máy chưa kịp cài CUDA mà ghi cảnh báo rõ."""
+    torch_ver = str(getattr(torch_mod, "__version__", "?"))
+    if torch_mod.cuda.is_available():
+        gpu_hw = _detect_nvidia_gpu_via_smi()
+        VoiceStudioService._cuda_diagnostic = {
+            "has_nvidia_gpu": True,
+            "gpu_name": gpu_hw,
+            "cuda_available": True,
+            "torch_version": torch_ver,
+            "python_exe": sys.executable,
+            "needs_cuda_repair": False,
+        }
+        return True
+
+    gpu_hw = _detect_nvidia_gpu_via_smi()
+    VoiceStudioService._cuda_diagnostic = {
+        "has_nvidia_gpu": bool(gpu_hw),
+        "gpu_name": gpu_hw,
+        "cuda_available": False,
+        "torch_version": torch_ver,
+        "python_exe": sys.executable,
+        "needs_cuda_repair": bool(gpu_hw),
+    }
+
+    strict_mode = (
+        bool(strict)
+        if strict is not None
+        else (os.environ.get("STRICT_REQUIRE_CUDA_VOICE", "") == "1")
+    )
+    if gpu_hw and strict_mode and os.environ.get("ALLOW_CPU_VOICE_FALLBACK", "") != "1":
         err_msg = (
             f"❌ Phát hiện GPU NVIDIA ({gpu_hw}) nhưng Python đang chạy ({sys.executable}) "
-            f"chỉ có PyTorch CPU (torch={getattr(torch_mod, '__version__', '?')}, CUDA=False). "
-            f"Hệ thống đã CHẶN chạy Voice bằng CPU để tránh render chậm ~10 tiếng/file! "
-            f"Vui lòng chạy lại app bằng Python CUDA (3.11) hoặc chạy Cai_Dat_May_Moi.bat."
+            f"chỉ có PyTorch CPU (torch={torch_ver}, CUDA=False). "
+            f"Vui lòng bấm nút 'Tự Động Cài PyTorch GPU CUDA' trên giao diện hoặc chạy Cai_Dat_May_Moi.bat."
         )
         _vs_runtime_log("error", err_msg)
         raise RuntimeError(err_msg)
+
+    if gpu_hw:
+        _vs_runtime_log(
+            "warn",
+            f"⚠️ Phát hiện GPU NVIDIA ({gpu_hw}) nhưng Python ({sys.executable}) đang cài PyTorch CPU (torch={torch_ver}, CUDA=False). "
+            f"Đang chạy tạm bằng CPU (sẽ chậm hơn GPU ~15-30 lần) để không làm gián đoạn hàng đợi — hãy bấm nút '⚡ Cài PyTorch GPU CUDA' ở đầu trang!",
+        )
     return False
 
 
@@ -2537,6 +2740,7 @@ class VoiceStudioService:
     _instance = None
     _model = None
     _last_device: str = "cpu"
+    _cuda_diagnostic: Dict[str, Any] = {}
     _prompt_cache: Dict[str, Any] = {}
     _daemon_proc: Optional[subprocess.Popen] = None
     _daemon_lock = None
@@ -2868,6 +3072,8 @@ class VoiceStudioService:
                             "pip",
                             "install",
                             "--upgrade",
+                            "--upgrade-strategy",
+                            "only-if-needed",
                             "--prefer-binary",
                             "transformers>=5.3.0",
                             "accelerate>=1.1.0",

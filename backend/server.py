@@ -2248,6 +2248,86 @@ except Exception:
             restart_app=bool(restart),
         )
 
+    _cuda_repair_lock = threading.Lock()
+    _cuda_repair_state: Dict[str, Any] = {
+        "running": False,
+        "status": "idle",
+        "message": "",
+        "progress": 0,
+        "restarting": False,
+        "error": None,
+    }
+
+    @app.get("/api/system/cuda-status")
+    def api_get_cuda_status(force: bool = False):
+        from backend.voice_service import get_cuda_runtime_diagnostic
+
+        diag = get_cuda_runtime_diagnostic(force_refresh=bool(force))
+        with _cuda_repair_lock:
+            rep_snapshot = dict(_cuda_repair_state)
+        return {"success": True, **diag, "repair_state": rep_snapshot}
+
+    @app.post("/api/system/repair-cuda")
+    def api_repair_pytorch_cuda():
+        from backend.logger_service import _schedule_full_application_reset
+        from backend.voice_service import install_pytorch_cuda_for_python
+
+        with _cuda_repair_lock:
+            if _cuda_repair_state.get("running"):
+                return {
+                    "success": True,
+                    "already_running": True,
+                    "repair_state": dict(_cuda_repair_state),
+                }
+            _cuda_repair_state.update(
+                {
+                    "running": True,
+                    "status": "installing",
+                    "message": "Đang bắt đầu tải và nâng cấp PyTorch GPU CUDA (~2.4 GB)...",
+                    "progress": 10,
+                    "restarting": False,
+                    "error": None,
+                }
+            )
+
+        def _worker():
+            def _on_prog(msg: str, pct: int):
+                with _cuda_repair_lock:
+                    _cuda_repair_state["message"] = str(msg)
+                    _cuda_repair_state["progress"] = int(pct)
+
+            res = install_pytorch_cuda_for_python(sys.executable, progress_cb=_on_prog)
+            if res.get("success"):
+                with _cuda_repair_lock:
+                    _cuda_repair_state.update(
+                        {
+                            "running": False,
+                            "status": "restarting",
+                            "message": f"✅ Đã cài xong PyTorch GPU CUDA ({res.get('torch_version', '')})! Đang khởi động lại ứng dụng...",
+                            "progress": 98,
+                            "restarting": True,
+                            "error": None,
+                        }
+                    )
+                time.sleep(1.0)
+                _schedule_full_application_reset(base_dir)
+            else:
+                err = str(res.get("error") or "Không thể tải/cài PyTorch CUDA")
+                with _cuda_repair_lock:
+                    _cuda_repair_state.update(
+                        {
+                            "running": False,
+                            "status": "error",
+                            "message": f"❌ Cài PyTorch CUDA thất bại: {err}",
+                            "progress": 0,
+                            "restarting": False,
+                            "error": err,
+                        }
+                    )
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return {"success": True, "started": True, "repair_state": dict(_cuda_repair_state)}
+
     @app.websocket("/ws")
     async def websocket_endpoint(websocket: WebSocket):
         main_loop_ref["loop"] = asyncio.get_running_loop()

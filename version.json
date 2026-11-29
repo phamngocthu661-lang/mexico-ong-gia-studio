@@ -1,8 +1,8 @@
 {
-  "version": "V2.2.15",
-  "build_number": 235,
-  "released_at": "2026-11-29 14:34:31",
+  "version": "V2.2.16",
+  "build_number": 236,
+  "released_at": "2026-11-29 17:21:25",
   "repo": "phamngocthu661-lang/mexico-ong-gia-studio",
   "branch": "main",
-  "changelog": "V2.2.15: Fix Voice GPU cham 10 tieng (tranh tran VRAM 6GB sang Shared RAM voi CAP-170-G2 & Watchdog RTF/VRAM, co lap Voice khoi FFmpeg, khoa chay nham Python CPU, bo chan tai Stock truoc Voice, log chi tiet RTF & VRAM)"
+  "changelog": "V2.2.16: Khac phuc triet de may NVIDIA dinh torch+cpu (khong chan chet 99 video, tu quet Python CUDA & tu dong nang cap PyTorch CPU -> GPU CUDA 12.1 + nut 1-Click sua CUDA tren UI)"
 }

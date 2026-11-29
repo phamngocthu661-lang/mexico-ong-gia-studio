@@ -52,6 +52,244 @@ def check_module(mod_name: str) -> bool:
     return res.returncode == 0
 
 
+def _has_nvidia_gpu_hardware_cli() -> str:
+    """Trả về thông tin GPU NVIDIA qua nvidia-smi nếu có card rời NVIDIA trên máy."""
+    try:
+        res = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,memory.total",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            creationflags=0x08000000 if os.name == "nt" else 0,
+        )
+        if res.returncode == 0:
+            lines = [ln.strip() for ln in (res.stdout or "").splitlines() if ln.strip()]
+            return " | ".join(lines)
+    except Exception:
+        pass
+    return ""
+
+
+def _is_pytorch_wheel_host_reachable(timeout_sec: float = 3.0) -> bool:
+    """Kiểm tra nhanh kết nối tới kho tải PyTorch CUDA để tránh treo lúc máy offline."""
+    try:
+        import urllib.request
+
+        req = urllib.request.Request(
+            "https://download.pytorch.org/whl/cu121/",
+            method="HEAD",
+            headers={"User-Agent": "MexicoStudio/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            return int(getattr(resp, "status", 200) or 200) < 500
+    except Exception:
+        return False
+
+
+def _install_pytorch_cuda_for_exe(
+    py_exe: str,
+    allow_cpu_fallback: bool = True,
+    show_console_if_hidden: bool = False,
+) -> bool:
+    """Cài đè PyTorch + TorchAudio + TorchVision bản GPU CUDA (12.1 -> 12.4) cho python chỉ định."""
+    plans = [
+        (
+            "PyTorch 2.5.1 + GPU CUDA 12.1",
+            [
+                py_exe,
+                "-m",
+                "pip",
+                "install",
+                "--upgrade",
+                "--force-reinstall",
+                "--no-cache-dir",
+                "--prefer-binary",
+                "torch==2.5.1",
+                "torchaudio==2.5.1",
+                "torchvision==0.20.1",
+                "--index-url",
+                "https://download.pytorch.org/whl/cu121",
+            ],
+        ),
+        (
+            "PyTorch GPU CUDA 12.4",
+            [
+                py_exe,
+                "-m",
+                "pip",
+                "install",
+                "--upgrade",
+                "--force-reinstall",
+                "--no-cache-dir",
+                "--prefer-binary",
+                "torch>=2.5.0,<2.7.0",
+                "torchaudio>=2.5.0,<2.7.0",
+                "torchvision",
+                "--index-url",
+                "https://download.pytorch.org/whl/cu124",
+            ],
+        ),
+    ]
+    if allow_cpu_fallback:
+        plans.append(
+            (
+                "PyTorch bản tiêu chuẩn (CPU)",
+                [
+                    py_exe,
+                    "-m",
+                    "pip",
+                    "install",
+                    "--prefer-binary",
+                    "torch>=2.5.0,<2.7.0",
+                    "torchaudio>=2.5.0,<2.7.0",
+                    "torchvision",
+                ],
+            )
+        )
+
+    need_new_console = False
+    if show_console_if_hidden and os.name == "nt":
+        try:
+            import ctypes
+
+            need_new_console = ctypes.windll.kernel32.GetConsoleWindow() == 0
+        except Exception:
+            need_new_console = False
+
+    if need_new_console:
+        helper_py = (
+            "import subprocess, sys; "
+            f"plans = {[(lbl, cmd) for lbl, cmd in plans]!r}; "
+            "print('===================================================================='); "
+            "print('  MEXICO ONG GIA STUDIO - TU DONG NANG CAP PYTORCH GPU CUDA'); "
+            "print('  Dang tai bo tang toc GPU (~2.4 GB, chi tai 1 lan duy nhat)...'); "
+            "print('===================================================================='); "
+            "ok = False\n"
+            "for lbl, cmd in plans:\n"
+            "    print(f'\\n>>> {lbl}...'); "
+            "    r = subprocess.run(cmd); "
+            "    if r.returncode == 0:\n"
+            "        c = subprocess.run([sys.executable, '-c', 'import torch; raise SystemExit(0 if torch.cuda.is_available() else 1)']); "
+            "        if c.returncode == 0:\n"
+            "            print('[OK] Da kich hoat GPU CUDA thanh cong!'); ok = True; break\n"
+            "sys.exit(0 if ok else 1)"
+        )
+        try:
+            res = subprocess.run(
+                [py_exe, "-c", helper_py],
+                timeout=1200,
+                creationflags=0x00000010,  # CREATE_NEW_CONSOLE
+            )
+            return res.returncode == 0
+        except Exception:
+            return False
+
+    for lbl, cmd in plans:
+        print(f"\n>>> Đang tải & cài đặt {lbl}...")
+        try:
+            res = subprocess.run(cmd, timeout=1200)
+            if res.returncode == 0:
+                if "CPU" in lbl:
+                    return True
+                chk = subprocess.run(
+                    [
+                        py_exe,
+                        "-c",
+                        "import torch; raise SystemExit(0 if torch.cuda.is_available() else 1)",
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=60,
+                )
+                if chk.returncode == 0:
+                    return True
+        except Exception:
+            pass
+    return False
+
+
+def _discover_all_python_candidates(local_appdata: str) -> tuple[list[str], set[str]]:
+    """Quét toàn bộ Python trên Windows (python_path.txt, thư mục chuẩn, py -0p, where python, Conda, VoiceStudio)."""
+    home_dir = Path.home()
+    home_local = str(home_dir / "AppData" / "Local")
+    appdata = os.environ.get("APPDATA") or str(home_dir / "AppData" / "Roaming")
+    candidates: list[str] = []
+    saved_python_paths: set[str] = set()
+
+    def _add_cand(p_str: str, is_saved: bool = False):
+        p_clean = str(p_str or "").strip().strip('"')
+        if not p_clean or "windowsapps" in p_clean.lower():
+            return
+        if not os.path.isfile(p_clean):
+            return
+        norm_p = os.path.normcase(os.path.abspath(p_clean))
+        if is_saved:
+            saved_python_paths.add(norm_p)
+        if not any(
+            os.path.normcase(os.path.abspath(x)) == norm_p for x in candidates
+        ):
+            candidates.append(p_clean)
+
+    for pf in [
+        ROOT_DIR / "config" / "python_path.txt",
+        Path(local_appdata) / "Mexico_Ong_Gia_Studio" / "python_path.txt",
+        Path(local_appdata) / "MexicoOngGiaStudio" / "python_path.txt",
+    ]:
+        if pf.exists():
+            try:
+                _add_cand(pf.read_text(encoding="utf-8"), is_saved=True)
+            except Exception:
+                pass
+
+    for py_rel in ("Python311", "Python312", "Python310", "Python313"):
+        _add_cand(os.path.join(local_appdata, "Programs", "Python", py_rel, "python.exe"))
+        _add_cand(os.path.join(home_local, "Programs", "Python", py_rel, "python.exe"))
+        _add_cand(os.path.join(r"C:\Program Files", py_rel, "python.exe"))
+        _add_cand(os.path.join("C:\\", py_rel, "python.exe"))
+
+    for extra_py in [
+        str(ROOT_DIR / "venv" / "Scripts" / "python.exe"),
+        str(ROOT_DIR / ".venv" / "Scripts" / "python.exe"),
+        os.path.join(appdata, "VoiceStudio", "runtime", "project", ".venv", "Scripts", "python.exe"),
+        str(home_dir / "miniconda3" / "python.exe"),
+        str(home_dir / "anaconda3" / "python.exe"),
+        os.path.join(local_appdata, "miniconda3", "python.exe"),
+        os.path.join(local_appdata, "anaconda3", "python.exe"),
+        r"C:\ProgramData\miniconda3\python.exe",
+        r"C:\ProgramData\anaconda3\python.exe",
+    ]:
+        _add_cand(extra_py)
+
+    for probe_cmd in (["py", "-0p"], ["where", "python"]):
+        try:
+            res = subprocess.run(
+                probe_cmd,
+                capture_output=True,
+                text=True,
+                timeout=3,
+                creationflags=0x08000000 if os.name == "nt" else 0,
+            )
+            if res.returncode == 0:
+                for raw_ln in (res.stdout or "").splitlines():
+                    ln = raw_ln.strip()
+                    if not ln:
+                        continue
+                    idx_exe = ln.lower().find("python.exe")
+                    if idx_exe != -1:
+                        # Với `py -0p`, dòng dạng `-V:3.11 * C:\...\python.exe` -> cắt đúng đường dẫn bắt đầu từ `X:\` hoặc `/`
+                        tok_start = max(ln.find(":\\") - 1, ln.find("\\\\"), 0)
+                        cand_exe = ln[tok_start : idx_exe + len("python.exe")].strip().lstrip("*").strip()
+                        _add_cand(cand_exe)
+        except Exception:
+            pass
+
+    return candidates, saved_python_paths
+
+
 def run_install_setup():
     print(
         "================================================================================"
@@ -89,16 +327,9 @@ def run_install_setup():
         "Đang nâng cấp pip, setuptools, wheel...",
     )
 
-    # 2. Cài đặt PyTorch + TorchAudio (Ưu tiên CUDA GPU, dự phòng bản chuẩn nếu máy không hỗ trợ)
+    # 2. Cài đặt PyTorch + TorchAudio (Bắt buộc GPU CUDA nếu máy có card NVIDIA)
     print("\n[BƯỚC 2/4] Kiểm tra và cài đặt PyTorch + TorchAudio (GPU CUDA)...")
-    has_nvidia_gpu = False
-    try:
-        gpu_res = subprocess.run(
-            ["nvidia-smi"], stdout=subprocess.PIPE, stderr=subprocess.PIPE
-        )
-        has_nvidia_gpu = gpu_res.returncode == 0
-    except Exception:
-        has_nvidia_gpu = False
+    has_nvidia_gpu = bool(_has_nvidia_gpu_hardware_cli())
 
     has_torch = (
         check_module("torch")
@@ -120,48 +351,21 @@ def run_install_setup():
         )
         if not cuda_ok:
             print(
-                "[!] Phát hiện card rời NVIDIA nhưng PyTorch hiện tại là bản CPU. Đang nâng cấp lên bản GPU CUDA..."
+                "[!] Phát hiện card rời NVIDIA nhưng PyTorch hiện tại là bản CPU. Đang cài đè lên bản GPU CUDA..."
             )
             has_torch = False
 
     if not has_torch:
-        ok_cu121 = run_pip(
-            [
-                "install",
-                "--prefer-binary",
-                "torch==2.5.1",
-                "torchaudio==2.5.1",
-                "torchvision==0.20.1",
-                "--index-url",
-                "https://download.pytorch.org/whl/cu121",
-            ],
-            "Đang tải PyTorch 2.5.1 + TorchVision GPU (CUDA 12.1)...",
+        ok_pt = _install_pytorch_cuda_for_exe(
+            PYTHON_EXE,
+            allow_cpu_fallback=(not has_nvidia_gpu),
+            show_console_if_hidden=False,
         )
-        if not ok_cu121 or not check_module("torch"):
-            print("[!] Đang chuyển sang tải PyTorch GPU (CUDA 12.4)...")
-            ok_cu124 = run_pip(
-                [
-                    "install",
-                    "--prefer-binary",
-                    "torch>=2.5.0,<2.9.0",
-                    "torchaudio>=2.5.0,<2.9.0",
-                    "torchvision",
-                    "--index-url",
-                    "https://download.pytorch.org/whl/cu124",
-                ],
-                "Đang tải PyTorch GPU (CUDA 12.4)...",
+        if not ok_pt and has_nvidia_gpu:
+            print(
+                "❌ [CẢNH BÁO] Không tải được PyTorch GPU CUDA (12.1/12.4) do mạng hoặc chặn tường lửa. "
+                "Vui lòng kiểm tra Internet/Driver NVIDIA rồi chạy lại Cai_Dat_May_Moi.bat (KHÔNG tự hạ về CPU)."
             )
-            if not ok_cu124 or not check_module("torch"):
-                run_pip(
-                    [
-                        "install",
-                        "--prefer-binary",
-                        "torch>=2.5.0,<2.9.0",
-                        "torchaudio>=2.5.0,<2.9.0",
-                        "torchvision",
-                    ],
-                    "Đang tải PyTorch bản tiêu chuẩn...",
-                )
     else:
         print("✅ PyTorch & TorchAudio (GPU CUDA) đã được cài đặt sẵn!")
 
@@ -299,6 +503,30 @@ def run_install_setup():
                 "Đang cài đặt onnxruntime-gpu...",
             )
 
+    # Chốt bảo vệ cuối Bước 3: đảm bảo requirements.txt / transformers không vô tình đè torch thành bản CPU
+    if has_nvidia_gpu:
+        cuda_still_ok = (
+            subprocess.run(
+                [
+                    PYTHON_EXE,
+                    "-c",
+                    "import torch; raise SystemExit(0 if torch.cuda.is_available() else 1)",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            ).returncode
+            == 0
+        )
+        if not cuda_still_ok:
+            print(
+                "[!] Phát hiện PyTorch bị gói khác ghi đè sang CPU sau Bước 3 -> Đang khôi phục ngay PyTorch GPU CUDA..."
+            )
+            _install_pytorch_cuda_for_exe(
+                PYTHON_EXE,
+                allow_cpu_fallback=False,
+                show_console_if_hidden=False,
+            )
+
     # 4. Kiểm tra và tự động tải Model AI OmniVoice (1.6 GB) nếu chưa có
     print("\n[BƯỚC 4/4] Kiểm tra bộ não giọng đọc AI Tây Ban Nha Mexico (OmniVoice)...")
     model_dir = ROOT_DIR / "pretrained_models" / "OmniVoice"
@@ -348,50 +576,16 @@ if "--setup" in sys.argv:
 def _ensure_preferred_python_runtime():
     """
     Nếu trên máy có nhiều phiên bản Python (ví dụ cả Python 3.14 và Python 3.11),
-    tự động ưu tiên chuyển sang bản Python đã cài đặt đầy đủ thư viện & PyTorch CUDA
-    (được lưu trong python_path.txt hoặc Python311) để không bao giờ chạy nhầm PyTorch CPU!
+    tự động ưu tiên chuyển sang bản Python đã cài đặt đầy đủ thư viện & PyTorch CUDA.
+    Nếu toàn máy đều bị dính PyTorch CPU trong khi có GPU NVIDIA, tự động vá sang CUDA 12.1 khi có mạng.
     """
-    # Chỉ bỏ qua khi chính process này đã xác nhận xong cấu hình CUDA ở bước cha.
-    # Không tin riêng DRAMA_PYTHON_SWITCHED=1 vì OTA helper hoặc batch script bên ngoài có thể set sẵn cờ này trên Python CPU.
     if os.environ.get("DRAMA_CUDA_CHECKED") == "1":
         return
 
     local_appdata = os.environ.get("LOCALAPPDATA") or str(
         Path.home() / "AppData" / "Local"
     )
-    home_local_appdata = str(Path.home() / "AppData" / "Local")
-    candidates = []
-    saved_python_paths = set()
-
-    for pf in [
-        ROOT_DIR / "config" / "python_path.txt",
-        Path(local_appdata) / "Mexico_Ong_Gia_Studio" / "python_path.txt",
-        Path(local_appdata) / "MexicoOngGiaStudio" / "python_path.txt",
-    ]:
-        if pf.exists():
-            try:
-                saved = pf.read_text(encoding="utf-8").strip().strip('"')
-                if saved and os.path.exists(saved):
-                    if saved not in candidates:
-                        candidates.append(saved)
-                    saved_python_paths.add(os.path.normcase(os.path.abspath(saved)))
-            except Exception:
-                pass
-
-    for std_py in [
-        str(ROOT_DIR / "venv" / "Scripts" / "python.exe"),
-        str(ROOT_DIR / ".venv" / "Scripts" / "python.exe"),
-        os.path.join(local_appdata, "Programs", "Python", "Python311", "python.exe"),
-        os.path.join(home_local_appdata, "Programs", "Python", "Python311", "python.exe"),
-        os.path.join(local_appdata, "Programs", "Python", "Python312", "python.exe"),
-        os.path.join(home_local_appdata, "Programs", "Python", "Python312", "python.exe"),
-        os.path.join(local_appdata, "Programs", "Python", "Python310", "python.exe"),
-        r"C:\Program Files\Python311\python.exe",
-        r"C:\Program Files\Python312\python.exe",
-        r"C:\Python311\python.exe",
-    ]:
-        if os.path.exists(std_py) and std_py not in candidates:
-            candidates.append(std_py)
+    candidates, saved_python_paths = _discover_all_python_candidates(local_appdata)
 
     cur_exe = os.path.normcase(os.path.abspath(sys.executable))
     # App giao diện chạy bằng Edge/Chrome --app nên không bắt buộc pywebview (tránh loại nhầm Python CUDA thiếu webview)
@@ -422,7 +616,7 @@ def _ensure_preferred_python_runtime():
         except Exception:
             return 1
 
-    # Bổ sung cả Python đang chạy vào danh sách so sánh (để nếu Python 3.14 đang chạy chỉ là CPU trong khi Python 3.11 có CUDA -> tự chuyển sang CUDA!)
+    # Bổ sung cả Python đang chạy vào danh sách so sánh (để nếu bản đang chạy chỉ là CPU trong khi bản khác có CUDA -> tự chuyển sang CUDA!)
     all_eval_cands = []
     seen_norm = set()
     for c in [sys.executable, *candidates]:
@@ -447,6 +641,25 @@ def _ensure_preferred_python_runtime():
             best_cand = (c_path, c_norm)
         if sc == 2:
             break
+
+    # Tự chữa 1 lần khi toàn bộ Python trên máy có GPU NVIDIA đều bị dính PyTorch CPU (như máy Admin torch+cpu)
+    if (
+        best_score == 1
+        and best_cand is not None
+        and os.environ.get("DRAMA_SKIP_AUTO_CUDA_INSTALL") != "1"
+        and os.environ.get("DRAMA_CUDA_REPAIR_TRIED") != "1"
+        and _has_nvidia_gpu_hardware_cli()
+        and _is_pytorch_wheel_host_reachable(timeout_sec=3.0)
+    ):
+        os.environ["DRAMA_CUDA_REPAIR_TRIED"] = "1"
+        target_py_repair = best_cand[0]
+        if _install_pytorch_cuda_for_exe(
+            target_py_repair,
+            allow_cpu_fallback=False,
+            show_console_if_hidden=True,
+        ):
+            if _probe_python(target_py_repair) == 0:
+                best_score = 2
 
     # Máy quá bận hoặc chưa tìm thấy CUDA ở vòng quét đầu: bảo vệ cấu hình đã lưu, không hạ cấp xuống bản CPU.
     persist_choice = best_score == 2 or not bool(saved_python_paths)
